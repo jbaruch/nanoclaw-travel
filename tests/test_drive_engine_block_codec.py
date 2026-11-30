@@ -201,6 +201,24 @@ def test_extended_properties_read_with_no_description_at_all():
     assert parsed.identity == "BNA-JFK-20200712T0900Z"
 
 
+def test_extended_v1_preserves_drive_identity_without_gps_evidence():
+    ext = build_extended_properties(
+        identity="BNA-JFK-20200712T0900Z",
+        kind="airport_departure",
+        baseline_seconds=1500,
+        anchor=_dt(8, 0),
+        origin="Hotel X",
+        destination="BNA",
+    )
+    assert ext["private"]["dengine_schema_version"] == "2"
+    ext["private"]["dengine_schema_version"] = "1"
+    del ext["private"]["dengine_gps_seam"]
+    parsed = parse_block({"id": "evt1", **ext_event(ext)})
+    assert parsed is not None
+    assert parsed.identity == "BNA-JFK-20200712T0900Z"
+    assert parsed.gps_seam == ""
+
+
 def test_extended_unknown_version_is_no_unified_state():
     # An extendedProperties map at a version this codec does not accept is "no
     # unified state here" — with no legacy description marker, the event parses to

@@ -95,9 +95,6 @@ _TEXT_AIRPORT = re.compile(r"[A-Z]{3} airport")
 
 SWEEP_WINDOW = timedelta(days=14)
 
-# A location arriving during a sweep may be slightly newer than its cycle clock.
-_MAX_LIVE_ORIGIN_FUTURE_MINUTES = 2
-
 # Shadow / dry-run opt-in (#156 R4): plan and render, write nothing. Lets a
 # block-shape change be validated against the production calendar before the
 # cutover applies anything. The rendering itself lives in `shadow.py`.
@@ -526,8 +523,7 @@ def build_plan(
         airport = normalized.airport_info.get(later.dep_airport)
         if not confirmed and live_fix is not None and airport is not None:
             captured, lat, lon = live_fix
-            latest_fix = now + timedelta(minutes=_MAX_LIVE_ORIGIN_FUTURE_MINUTES)
-            if arrival <= captured < later.effective_dep and captured <= latest_fix:
+            if arrival <= captured < later.effective_dep:
                 _on_path("flight-assist")
                 from phase_markers import at_departure_airport
 
@@ -978,7 +974,7 @@ def _live_location_fix(now: datetime, max_age_minutes: int) -> tuple[datetime, f
     if when.tzinfo is None:
         return None
     age = (now - when.astimezone(UTC)).total_seconds() / 60
-    if age < -_MAX_LIVE_ORIGIN_FUTURE_MINUTES or age > max_age_minutes:
+    if age < 0 or age > max_age_minutes:
         return None
     lat, lng = loc.get("latitude"), loc.get("longitude")
     if isinstance(lat, int | float) and isinstance(lng, int | float):
@@ -1995,7 +1991,8 @@ def _run_sweep() -> dict:
     )
     current_blocks = [b for b in (parse_block(e) for e in _items(raw)) if b is not None]
 
-    live_fix = _live_location_fix(now, MAX_LIVE_ORIGIN_AGE_MINUTES)
+    # Validate freshness against the location read, not the start of the sweep.
+    live_fix = _live_location_fix(datetime.now(UTC), MAX_LIVE_ORIGIN_AGE_MINUTES)
     live_origin = f"{live_fix[1]},{live_fix[2]}" if live_fix is not None else None
 
     result = build_plan(

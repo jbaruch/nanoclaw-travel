@@ -37,7 +37,7 @@ from leg_anchor import ConcreteLeg
 
 # --- schema + generations ---------------------------------------------------
 
-UNIFIED_BLOCK_SCHEMA_VERSION = 1
+UNIFIED_BLOCK_SCHEMA_VERSION = 2
 
 GEN_UNIFIED = "unified"
 EV_PRESENTATION_PREFIX = "EV planning: "
@@ -276,12 +276,12 @@ def _event_extended_private(event: object) -> dict | None:
 def _parse_extended_block(private: dict, event_id: str | None) -> ParsedBlock | None:
     """Read a unified block off `extendedProperties.private`, or None.
 
-    Returns None when the map carries no current-version `dengine_*` state or lacks
-    a usable leg identity. A version other than the current one reads as "no unified state
-    here" and returns None too; the writer and reader ship together, so a mismatch
-    is only a transient rollout artifact that the next same-version sweep rewrites.
+    Version 1 has no GPS seam. Normalize it on read without changing Calendar;
+    the next ordinary owner patch writes version 2. Unknown versions and maps
+    without leg identity are not usable drive-block state.
     """
-    if private.get(_EXT_KEY_VERSION) != str(UNIFIED_BLOCK_SCHEMA_VERSION):
+    version = private.get(_EXT_KEY_VERSION)
+    if version not in ("1", str(UNIFIED_BLOCK_SCHEMA_VERSION)):
         return None
     identity = private.get(_EXT_KEY_LEG)
     kind = private.get(_EXT_KEY_KIND)
@@ -289,7 +289,7 @@ def _parse_extended_block(private: dict, event_id: str | None) -> ParsedBlock | 
         return None
     origin = private.get(_EXT_KEY_ORIGIN)
     destination = private.get(_EXT_KEY_DESTINATION)
-    gps_seam = private.get(_EXT_KEY_GPS_SEAM)
+    gps_seam = private.get(_EXT_KEY_GPS_SEAM) if version != "1" else None
     return ParsedBlock(
         generation=GEN_UNIFIED,
         event_id=event_id,
