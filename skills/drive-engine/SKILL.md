@@ -57,7 +57,7 @@ Run this when the owner confirms attendance or the existing travel intake has ac
 
 ## Step 5 — Configure grounded EV drive planning
 
-Read the complete contract:
+Before recording EV preferences or relying on the scoped provider lookup, read the complete contract below. If it is missing or unreadable, stop the affected action.
 
 ```text
 skills/drive-engine/ev-planning-contract.md
