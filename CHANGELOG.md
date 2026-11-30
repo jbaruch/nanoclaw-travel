@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.16 — 2026-11-23
+
+- fix(drive-engine): skip bridges for overlapping meetings (#393)
+
+## 0.3.15 — 2026-11-18
+
+- chore(renovate): drop the major update approval gate (#397)
+
+## 0.3.14 — 2026-11-18
+
+- refactor(rules): delete the expired ask-my-data rollout exception (#396)
+
+## 0.3.13 — 2026-11-17
+
+- chore(deps): make Renovate the only dependency scanner (#394)
+
+## 0.3.12 — 2026-11-17
+
+- Update dependency ruff to v0.17.5 (#383)
+
 ## 0.3.11 — 2026-11-15
 
 - feat: implement the architecture plan (#389)
