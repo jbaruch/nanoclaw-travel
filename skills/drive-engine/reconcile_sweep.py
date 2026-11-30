@@ -55,7 +55,7 @@ from attendance_source import attendance_desired_blocks  # noqa: E402
 from block_codec import ParsedBlock, parse_block  # noqa: E402
 from calendar_apply import apply_plan  # noqa: E402
 from drive_decision import load_verdicts, mark_asked, prune, record_drive_time  # noqa: E402
-from flight_identity import DEFAULT_IDENTITY_TOLERANCE, Flight, merge_flights  # noqa: E402
+from flight_identity import DEFAULT_IDENTITY_TOLERANCE, Flight, MergedFlight, merge_flights  # noqa: E402
 from flight_mask import flight_codes, is_flight_event, known_flight_codes  # noqa: E402
 from itinerary import (  # noqa: E402
     CANCELLED,
@@ -467,6 +467,7 @@ def build_plan(
     home_address: str | None = None,
     home_airports: frozenset[str] = frozenset(),
     live_origin: str | None = None,
+    live_fix: tuple[datetime, float, float] | None = None,
     tripit_flights: list | None = None,
     boarding_present: Callable | None = None,
     lodging_blocks: list[DesiredBlock] | None = None,
@@ -502,6 +503,29 @@ def build_plan(
             home_airports=home_airports,
             unplaced=normalized.unplaced,
         )
+
+    def left_terminal(earlier: MergedFlight, later: MergedFlight) -> bool:
+        if live_fix is None or earlier.arr_airport != later.dep_airport:
+            return False
+        captured, lat, lon = live_fix
+        arrival = earlier.effective_arr
+        airport = normalized.airport_info.get(later.dep_airport)
+        if (
+            arrival is None
+            or airport is None
+            or not arrival <= captured <= now < later.effective_dep
+        ):
+            return False
+        _on_path("flight-assist")
+        from phase_markers import at_departure_airport
+
+        return (
+            at_departure_airport(
+                origin_lat=lat, origin_lon=lon, dep_lat=airport.lat, dep_lon=airport.lon
+            )
+            is False
+        )
+
     result = build_reconcile_plan(
         flights=normalized.flights,
         airport_info=normalized.airport_info,
@@ -513,6 +537,7 @@ def build_plan(
         itinerary=itinerary,
         now=now,
         live_origin=live_origin,
+        left_terminal=left_terminal,
         boarding_present=boarding_present,
         extra_desired=meeting_blocks + list(lodging_blocks or []),
         extra_held=list(held or []) + retained,
@@ -912,7 +937,7 @@ def _boarding_block_end_times(calendar, find_events_args, items, byair_calendar_
     return ends
 
 
-def _fresh_live_origin(now: datetime, max_age_minutes: int) -> str | None:
+def _live_location_fix(now: datetime, max_age_minutes: int) -> tuple[datetime, float, float] | None:
     _on_path("flight-assist")
     from state import read_current_location
 
@@ -930,7 +955,7 @@ def _fresh_live_origin(now: datetime, max_age_minutes: int) -> str | None:
         return None
     lat, lng = loc.get("latitude"), loc.get("longitude")
     if isinstance(lat, int | float) and isinstance(lng, int | float):
-        return f"{lat},{lng}"
+        return when, lat, lng
     return None
 
 
@@ -1943,7 +1968,8 @@ def _run_sweep() -> dict:
     )
     current_blocks = [b for b in (parse_block(e) for e in _items(raw)) if b is not None]
 
-    live_origin = _fresh_live_origin(now, MAX_LIVE_ORIGIN_AGE_MINUTES)
+    live_fix = _live_location_fix(now, MAX_LIVE_ORIGIN_AGE_MINUTES)
+    live_origin = f"{live_fix[1]},{live_fix[2]}" if live_fix is not None else None
 
     result = build_plan(
         flight_records=records,
@@ -1959,6 +1985,7 @@ def _run_sweep() -> dict:
         home_address=home,
         home_airports=home_airports,
         live_origin=live_origin,
+        live_fix=live_fix,
         held=meeting_held + lodging_held,
         itinerary=itinerary,
         postarrival_meetings=postarrival_meetings,

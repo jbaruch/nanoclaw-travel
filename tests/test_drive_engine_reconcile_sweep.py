@@ -1028,7 +1028,8 @@ def test_live_fix_freshness_includes_mid_sweep_arrival(monkeypatch, age_seconds,
         "longitude": -86.7,
     }
     monkeypatch.setattr(state, "read_current_location", lambda: fix)
-    assert reconcile_sweep._fresh_live_origin(NOW, 30) == expected
+    location = reconcile_sweep._live_location_fix(NOW, 30)
+    assert (f"{location[1]},{location[2]}" if location is not None else None) == expected
 
 
 @pytest.mark.parametrize("live_origin,source", [("36.1,-86.7", "live_gps"), (None, "planned")])
@@ -1048,3 +1049,34 @@ def test_departure_origin_source_is_reported_without_location_values(live_origin
     assert departures[0]["source"] == source
     assert HOME not in json.dumps(departures)
     assert "36.1" not in json.dumps(departures)
+
+
+@pytest.mark.parametrize(
+    ("fix_minutes", "latitude", "expected"),
+    [(5, 35.9, True), (5, 36.1, False), (25, 35.9, False), (None, 35.9, False)],
+)
+def test_same_airport_seam_needs_offsite_fix_after_landing(fix_minutes, latitude, expected):
+    def resolve(airport_id):
+        return ResolvedAirport(iata={3: "JFK", 4: "BNA", 5: "LAS"}[airport_id], lat=36.1, lon=-86.7)
+
+    records = [
+        _record(51, 3, 4, "2020-07-10T09:00:00Z", "2020-07-10T11:40:00Z"),
+        _record(52, 4, 5, "2020-07-10T20:00:00Z", "2020-07-10T23:00:00Z"),
+    ]
+    fix = (
+        (NOW - timedelta(minutes=fix_minutes), latitude, -86.7) if fix_minutes is not None else None
+    )
+    result = build_plan(
+        flight_records=records,
+        resolve_airport=resolve,
+        meeting_blocks=[],
+        current_blocks=[],
+        route=_route,
+        now=NOW,
+        home_address=HOME,
+        home_airports=frozenset({"BNA"}),
+        live_fix=fix,
+    )
+    created = {(entry.desired.kind, entry.desired.identity) for entry in result.plan.creates}
+    assert any(k == "airport_departure" and "BNA-LAS" in i for k, i in created) is expected
+    assert any(k == "airport_arrival" and "JFK-BNA" in i for k, i in created) is expected
