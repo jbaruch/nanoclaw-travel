@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.19 — 2026-11-30
+
+- Read the EV planner contract from its skill (#399)
+
 ## 0.3.18 — 2026-11-30
 
 - docs(rules): drop duplicate tz rule; stub schedule contract (#385)
