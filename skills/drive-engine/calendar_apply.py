@@ -203,6 +203,7 @@ def _desired_extended_properties(desired: DesiredBlock) -> dict:
         origin=desired.origin,
         destination=desired.destination,
         window_end=desired.window_end,
+        gps_seam=desired.gps_seam,
     )
 
 

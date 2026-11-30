@@ -86,6 +86,7 @@ _EXT_KEY_ANCHOR = "dengine_a"
 _EXT_KEY_WINDOW_END = "dengine_we"
 _EXT_KEY_ORIGIN = "dengine_o"
 _EXT_KEY_DESTINATION = "dengine_d"
+_EXT_KEY_GPS_SEAM = "dengine_gps_seam"
 _EXT_KEY_ALERTED = "dengine_al"
 
 
@@ -146,6 +147,7 @@ def build_extended_properties(
     destination: str,
     window_end: datetime | None = None,
     alerted: frozenset | set = frozenset(),
+    gps_seam: str = "",
 ) -> dict:
     """The `extendedProperties` field VALUE carrying the block's machine state —
     the #178 migration target and the schema's source of truth.
@@ -174,6 +176,8 @@ def build_extended_properties(
         _EXT_KEY_DESTINATION: destination,
         _EXT_KEY_ALERTED: serialize_alerted(alerted),
     }
+    if gps_seam:
+        private[_EXT_KEY_GPS_SEAM] = gps_seam
     if window_end is not None:
         private[_EXT_KEY_WINDOW_END] = window_end.isoformat()
     return {"private": private}
@@ -208,6 +212,7 @@ class ParsedBlock:
     duration_seconds: int | None = field(default=None, compare=False)
     start: datetime | None = field(default=None, compare=False)
     end: datetime | None = field(default=None, compare=False)
+    gps_seam: str = ""
 
 
 def _event_start_timezone(event: object) -> str | None:
@@ -285,6 +290,7 @@ def _parse_extended_block(private: dict, event_id: str | None) -> ParsedBlock | 
         return None
     origin = private.get(_EXT_KEY_ORIGIN)
     destination = private.get(_EXT_KEY_DESTINATION)
+    gps_seam = private.get(_EXT_KEY_GPS_SEAM)
     return ParsedBlock(
         generation=GEN_UNIFIED,
         event_id=event_id,
@@ -296,6 +302,7 @@ def _parse_extended_block(private: dict, event_id: str | None) -> ParsedBlock | 
         origin=origin if isinstance(origin, str) else None,
         destination=destination if isinstance(destination, str) else None,
         alerted=parse_alerted(private.get(_EXT_KEY_ALERTED)),
+        gps_seam=gps_seam if isinstance(gps_seam, str) else "",
     )
 
 

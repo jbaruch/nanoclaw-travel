@@ -69,6 +69,7 @@ class DesiredBlock:
     # instead (#381): `anchor` is then the Prep start. Notice-only, never
     # persisted, so the block itself does not change shape.
     prep_for: datetime | None = None
+    gps_seam: str = ""
 
 
 @dataclass(frozen=True)
@@ -246,6 +247,7 @@ def _needs_update(current: ParsedBlock, desired: DesiredBlock) -> bool:
         current.anchor != desired.anchor
         or current.origin != desired.origin
         or current.destination != desired.destination
+        or current.gps_seam != desired.gps_seam
         or current.window_end != desired.window_end
     ):
         return True

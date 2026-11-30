@@ -189,6 +189,8 @@ Rollout order (per `coding-policy: stateful-artifacts`, Cross-Pipeline Schema Bu
 
 Extended-properties shape (`extendedProperties.private`, a flat string→string map; `block_codec.build_extended_properties` is the source of truth): every key is `dengine_`-namespaced to stay collision-safe in the shared map, every value is a string. `dengine_schema_version` (auditable version, spelled out per `coding-policy: stateful-artifacts`), `dengine_leg` (leg identity), `dengine_kind`, `dengine_b` (baseline seconds), `dengine_a` (anchor ISO-8601), `dengine_we` (transfer window end, optional), `dengine_o` / `dengine_d` (routed endpoints), `dengine_al` (comma-joined alert record). A map whose version is missing or not the current one reads as "no unified state here": the event is not a drive block. `UNIFIED_BLOCK_SCHEMA_VERSION` (the drive-engine codec's version constant) is unchanged — the state's fields and meaning are identical, only its carrier moves.
 
+Optional `dengine_gps_seam` identifies the exact incoming/outgoing flight pair whose landside break was confirmed by GPS. No marker means no retained GPS evidence.
+
 Blocks are stamped Tangerine (`colorId` "6") so they read as visually distinct from meetings and flights (#167). The colour is a write-only presentation attribute, not machine state read back off the event — `calendar_apply.py` sets it on both create and shift (named constant `_DRIVE_BLOCK_COLOR_ID`); no reader consults it.
 
 ### Legacy drive-planner blocks — recognized, never written

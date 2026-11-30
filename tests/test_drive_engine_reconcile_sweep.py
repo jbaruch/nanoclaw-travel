@@ -1053,10 +1053,16 @@ def test_departure_origin_source_is_reported_without_location_values(live_origin
 
 
 @pytest.mark.parametrize(
-    ("fix_minutes", "latitude", "expected"),
-    [(5, 35.9, True), (5, 36.1, False), (25, 35.9, False), (None, 35.9, False)],
+    ("fix_minutes", "latitude", "status", "expected"),
+    [
+        (5, 35.9, "landed", True),
+        (5, 36.1, "landed", False),
+        (25, 35.9, "landed", False),
+        (None, 35.9, "landed", False),
+        (5, 35.9, "en_route", False),
+    ],
 )
-def test_same_airport_seam_needs_offsite_fix_after_landing(fix_minutes, latitude, expected):
+def test_same_airport_seam_needs_offsite_fix_after_landing(fix_minutes, latitude, status, expected):
     def resolve(airport_id):
         return ResolvedAirport(iata={3: "JFK", 4: "BNA", 5: "LAS"}[airport_id], lat=36.1, lon=-86.7)
 
@@ -1064,6 +1070,7 @@ def test_same_airport_seam_needs_offsite_fix_after_landing(fix_minutes, latitude
         _record(51, 3, 4, "2020-07-10T09:00:00Z", "2020-07-10T11:40:00Z"),
         _record(52, 4, 5, "2020-07-10T20:00:00Z", "2020-07-10T23:00:00Z"),
     ]
+    records[0]["last_snapshot"] = {"computed_status": status}
     fix = (
         (NOW - timedelta(minutes=fix_minutes), latitude, -86.7) if fix_minutes is not None else None
     )
@@ -1083,16 +1090,20 @@ def test_same_airport_seam_needs_offsite_fix_after_landing(fix_minutes, latitude
     assert any(k == "airport_arrival" and "JFK-BNA" in i for k, i in created) is expected
 
 
-def test_sweep_keeps_existing_departure_when_fix_is_gone():
+@pytest.mark.parametrize("gps_confirmed", [False, True])
+def test_sweep_keeps_only_gps_confirmed_departure_when_fix_is_gone(gps_confirmed):
     departure_key = "BNA-LAS-20200710T2000Z"
     block = ParsedBlock(
-        generation="unified", event_id="existing", identity=departure_key, kind="airport_departure"
+        generation="unified",
+        event_id="existing",
+        identity=departure_key,
+        kind="airport_departure",
+        gps_seam=f"JFK-BNA-20200710T0900Z|{departure_key}" if gps_confirmed else "",
     )
+    arrived = _record(51, 3, 4, "2020-07-10T09:00:00Z", "2020-07-10T11:40:00Z")
+    arrived["last_snapshot"] = {"computed_status": "landed"}
     plan = build_plan(
-        flight_records=[
-            _record(51, 3, 4, "2020-07-10T09:00:00Z", "2020-07-10T11:40:00Z"),
-            _record(52, 4, 5, "2020-07-10T20:00:00Z", "2020-07-10T23:00:00Z"),
-        ],
+        flight_records=[arrived, _record(52, 4, 5, "2020-07-10T20:00:00Z", "2020-07-10T23:00:00Z")],
         resolve_airport=lambda i: ResolvedAirport(iata={3: "JFK", 4: "BNA", 5: "LAS"}[i]),
         meeting_blocks=[],
         current_blocks=[block],
@@ -1101,5 +1112,5 @@ def test_sweep_keeps_existing_departure_when_fix_is_gone():
         home_address=HOME,
         home_airports=frozenset({"BNA"}),
     ).plan
-    assert not plan.deletes
+    assert (not plan.deletes) is gps_confirmed
     assert not any(entry.desired.identity == departure_key for entry in plan.creates)

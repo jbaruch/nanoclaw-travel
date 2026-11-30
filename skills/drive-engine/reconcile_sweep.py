@@ -504,44 +504,53 @@ def build_plan(
             unplaced=normalized.unplaced,
         )
 
-    sweep_holds = list(held or []) + retained
-    existing_legs = {
-        (block.identity, block.kind)
-        for block in current_blocks
-        if block.end is None or block.end > now
+    gps_seams: dict[tuple[str, str], str] = {}
+    existing_seams = {
+        (block.identity, block.kind, block.gps_seam) for block in current_blocks if block.gps_seam
     }
 
     def left_terminal(earlier: MergedFlight, later: MergedFlight) -> bool:
         arrival = earlier.effective_arr
         if (
             earlier.arr_airport != later.dep_airport
+            or earlier.status != "landed"
             or arrival is None
             or not arrival <= now < later.effective_dep
         ):
             return False
+        incoming = canonical_flight_key(earlier)
+        outgoing = canonical_flight_key(later)
+        seam = f"{incoming}|{outgoing}"
+        keys = ((incoming, "airport_arrival"), (outgoing, "airport_departure"))
+        confirmed = any((*key, seam) in existing_seams for key in keys)
         airport = normalized.airport_info.get(later.dep_airport)
-        if live_fix is not None and airport is not None:
+        if not confirmed and live_fix is not None and airport is not None:
             captured, lat, lon = live_fix
             if arrival <= captured <= now:
                 _on_path("flight-assist")
                 from phase_markers import at_departure_airport
 
-                if (
+                confirmed = (
                     at_departure_airport(
                         origin_lat=lat, origin_lon=lon, dep_lat=airport.lat, dep_lon=airport.lon
                     )
                     is False
-                ):
-                    return True
-        # Returning to the airport or losing GPS does not disprove an
-        # earlier exit. Keep existing blocks without creating new ones.
-        for flight, kind in ((earlier, "airport_arrival"), (later, "airport_departure")):
-            key = canonical_flight_key(flight)
-            if (key, kind) in existing_legs:
-                sweep_holds.append(
-                    HeldLeg(key, kind, "", None, "no current airport exit evidence", announce=False)
                 )
-        return False
+        if confirmed:
+            gps_seams.update((key, seam) for key in keys)
+        return confirmed
+
+    def adjust_and_mark(blocks, arrival_guards, current, held_legs):
+        if adjust_drives is not None:
+            blocks, charging_holds = adjust_drives(blocks, arrival_guards, current, held_legs)
+        else:
+            charging_holds = []
+        return [
+            replace(block, gps_seam=gps_seams[(block.identity, block.kind)])
+            if (block.identity, block.kind) in gps_seams
+            else block
+            for block in blocks
+        ], charging_holds
 
     result = build_reconcile_plan(
         flights=normalized.flights,
@@ -557,9 +566,9 @@ def build_plan(
         left_terminal=left_terminal,
         boarding_present=boarding_present,
         extra_desired=meeting_blocks + list(lodging_blocks or []),
-        extra_held=sweep_holds,
+        extra_held=list(held or []) + retained,
         postarrival_meetings=postarrival_meetings,
-        adjust_drives=adjust_drives,
+        adjust_drives=adjust_and_mark,
     )
     plan = replace(
         result.plan,
