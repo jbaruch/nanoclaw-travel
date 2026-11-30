@@ -52,7 +52,7 @@ from engine import AirportInfo, build_reconcile_plan, itinerary_for  # noqa: E40
 # E402: these bundle-local imports resolve only after the bootstrap above.
 from airport_facts_cache import StaticAirport, load_static_facts, store_static_facts  # noqa: E402
 from attendance_source import attendance_desired_blocks  # noqa: E402
-from block_codec import ParsedBlock, parse_block  # noqa: E402
+from block_codec import ParsedBlock, canonical_flight_key, parse_block  # noqa: E402
 from calendar_apply import apply_plan  # noqa: E402
 from drive_decision import load_verdicts, mark_asked, prune, record_drive_time  # noqa: E402
 from flight_identity import DEFAULT_IDENTITY_TOLERANCE, Flight, MergedFlight, merge_flights  # noqa: E402
@@ -504,27 +504,40 @@ def build_plan(
             unplaced=normalized.unplaced,
         )
 
+    sweep_holds = list(held or []) + retained
+    existing_legs = {(block.identity, block.kind) for block in current_blocks}
+
     def left_terminal(earlier: MergedFlight, later: MergedFlight) -> bool:
-        if live_fix is None or earlier.arr_airport != later.dep_airport:
-            return False
-        captured, lat, lon = live_fix
         arrival = earlier.effective_arr
-        airport = normalized.airport_info.get(later.dep_airport)
         if (
-            arrival is None
-            or airport is None
-            or not arrival <= captured <= now < later.effective_dep
+            earlier.arr_airport != later.dep_airport
+            or arrival is None
+            or not arrival <= now < later.effective_dep
         ):
             return False
-        _on_path("flight-assist")
-        from phase_markers import at_departure_airport
+        airport = normalized.airport_info.get(later.dep_airport)
+        if live_fix is not None and airport is not None:
+            captured, lat, lon = live_fix
+            if arrival <= captured <= now:
+                _on_path("flight-assist")
+                from phase_markers import at_departure_airport
 
-        return (
-            at_departure_airport(
-                origin_lat=lat, origin_lon=lon, dep_lat=airport.lat, dep_lon=airport.lon
-            )
-            is False
-        )
+                if (
+                    at_departure_airport(
+                        origin_lat=lat, origin_lon=lon, dep_lat=airport.lat, dep_lon=airport.lon
+                    )
+                    is False
+                ):
+                    return True
+        # Returning to the airport or losing GPS does not disprove an
+        # earlier exit. Keep existing blocks without creating new ones.
+        for flight, kind in ((earlier, "airport_arrival"), (later, "airport_departure")):
+            key = canonical_flight_key(flight)
+            if (key, kind) in existing_legs:
+                sweep_holds.append(
+                    HeldLeg(key, kind, "", None, "no current airport exit evidence", announce=False)
+                )
+        return False
 
     result = build_reconcile_plan(
         flights=normalized.flights,
@@ -540,7 +553,7 @@ def build_plan(
         left_terminal=left_terminal,
         boarding_present=boarding_present,
         extra_desired=meeting_blocks + list(lodging_blocks or []),
-        extra_held=list(held or []) + retained,
+        extra_held=sweep_holds,
         postarrival_meetings=postarrival_meetings,
         adjust_drives=adjust_drives,
     )

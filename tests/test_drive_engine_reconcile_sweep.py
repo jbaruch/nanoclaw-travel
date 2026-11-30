@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
 import pytest  # noqa: E402
 import reconcile_sweep  # noqa: E402
 from airport_facts_cache import StaticAirport  # noqa: E402
+from block_codec import ParsedBlock  # noqa: E402
 from flight_identity import TRIPIT, Flight  # noqa: E402
 from maps_client import MapsError, TravelTime  # noqa: E402
 from reconcile import Create, Delete, DesiredBlock, ReconcilePlan  # noqa: E402
@@ -1080,3 +1081,25 @@ def test_same_airport_seam_needs_offsite_fix_after_landing(fix_minutes, latitude
     created = {(entry.desired.kind, entry.desired.identity) for entry in result.plan.creates}
     assert any(k == "airport_departure" and "BNA-LAS" in i for k, i in created) is expected
     assert any(k == "airport_arrival" and "JFK-BNA" in i for k, i in created) is expected
+
+
+def test_sweep_keeps_existing_departure_when_fix_is_gone():
+    departure_key = "BNA-LAS-20200710T2000Z"
+    block = ParsedBlock(
+        generation="unified", event_id="existing", identity=departure_key, kind="airport_departure"
+    )
+    plan = build_plan(
+        flight_records=[
+            _record(51, 3, 4, "2020-07-10T09:00:00Z", "2020-07-10T11:40:00Z"),
+            _record(52, 4, 5, "2020-07-10T20:00:00Z", "2020-07-10T23:00:00Z"),
+        ],
+        resolve_airport=lambda i: ResolvedAirport(iata={3: "JFK", 4: "BNA", 5: "LAS"}[i]),
+        meeting_blocks=[],
+        current_blocks=[block],
+        route=_route,
+        now=NOW,
+        home_address=HOME,
+        home_airports=frozenset({"BNA"}),
+    ).plan
+    assert not plan.deletes
+    assert not any(entry.desired.identity == departure_key for entry in plan.creates)
