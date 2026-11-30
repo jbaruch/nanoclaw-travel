@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.18 — 2026-11-30
+
+- docs(rules): drop duplicate tz rule; stub schedule contract (#385)
+
 ## 0.3.17 — 2026-11-30
 
 - chore(deps): update dependency ruff to v0.17.6 (#398)
