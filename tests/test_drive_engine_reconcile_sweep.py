@@ -24,6 +24,8 @@ sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
 import pytest  # noqa: E402
 import reconcile_sweep  # noqa: E402
 from airport_facts_cache import StaticAirport  # noqa: E402
+from block_codec import ParsedBlock, parse_block  # noqa: E402
+from calendar_apply import build_create_args  # noqa: E402
 from flight_identity import TRIPIT, Flight  # noqa: E402
 from maps_client import MapsError, TravelTime  # noqa: E402
 from reconcile import Create, Delete, DesiredBlock, ReconcilePlan  # noqa: E402
@@ -1012,14 +1014,14 @@ def test_resolve_a_refresh_without_coordinates_keeps_the_cached_pair():
     "age_seconds,expected",
     [
         (-121, None),
-        (-120, "36.1,-86.7"),
-        (-11, "36.1,-86.7"),
+        (-120, None),
+        (-1, None),
         (0, "36.1,-86.7"),
         (1800, "36.1,-86.7"),
         (1801, None),
     ],
 )
-def test_live_fix_freshness_includes_mid_sweep_arrival(monkeypatch, age_seconds, expected):
+def test_live_fix_freshness_at_read_time(monkeypatch, age_seconds, expected):
     import state
 
     fix = {
@@ -1028,7 +1030,8 @@ def test_live_fix_freshness_includes_mid_sweep_arrival(monkeypatch, age_seconds,
         "longitude": -86.7,
     }
     monkeypatch.setattr(state, "read_current_location", lambda: fix)
-    assert reconcile_sweep._fresh_live_origin(NOW, 30) == expected
+    location = reconcile_sweep._live_location_fix(NOW, 30)
+    assert (f"{location[1]},{location[2]}" if location is not None else None) == expected
 
 
 @pytest.mark.parametrize("live_origin,source", [("36.1,-86.7", "live_gps"), (None, "planned")])
@@ -1048,3 +1051,85 @@ def test_departure_origin_source_is_reported_without_location_values(live_origin
     assert departures[0]["source"] == source
     assert HOME not in json.dumps(departures)
     assert "36.1" not in json.dumps(departures)
+
+
+@pytest.mark.parametrize(
+    ("fix_minutes", "latitude", "status", "expected"),
+    [
+        (5, 35.9, "landed", True),
+        (-1, 35.9, "landed", True),
+        (5, 36.1, "landed", False),
+        (25, 35.9, "landed", False),
+        (None, 35.9, "landed", False),
+        (5, 35.9, "en_route", False),
+    ],
+)
+def test_same_airport_seam_needs_offsite_fix_after_landing(fix_minutes, latitude, status, expected):
+    def resolve(airport_id):
+        return ResolvedAirport(iata={3: "JFK", 4: "BNA", 5: "LAS"}[airport_id], lat=36.1, lon=-86.7)
+
+    records = [
+        _record(51, 3, 4, "2020-07-10T09:00:00Z", "2020-07-10T11:40:00Z"),
+        _record(52, 4, 5, "2020-07-10T20:00:00Z", "2020-07-10T23:00:00Z"),
+    ]
+    records[0]["last_snapshot"] = {"computed_status": status}
+    fix = (
+        (NOW - timedelta(minutes=fix_minutes), latitude, -86.7) if fix_minutes is not None else None
+    )
+
+    def plan_at(now, current_blocks, live_fix=None):
+        return build_plan(
+            flight_records=records,
+            resolve_airport=resolve,
+            meeting_blocks=[],
+            route=_route,
+            home_address=HOME,
+            home_airports=frozenset({"BNA"}),
+            current_blocks=current_blocks,
+            now=now,
+            live_fix=live_fix,
+        ).plan
+
+    plan = plan_at(NOW, [], fix)
+    created = {(entry.desired.kind, entry.desired.identity) for entry in plan.creates}
+    assert any(k == "airport_departure" and "BNA-LAS" in i for k, i in created) is expected
+    assert any(k == "airport_arrival" and "JFK-BNA" in i for k, i in created) is expected
+    if expected:
+        departure = next(
+            entry.desired
+            for entry in plan.creates
+            if entry.desired.identity == "BNA-LAS-20200710T2000Z"
+        )
+        event = build_create_args(departure, calendar_id="primary")
+        parsed = parse_block({"id": "existing", **event})
+        assert parsed is not None
+        assert parsed.gps_seam == "JFK-BNA-20200710T0900Z|BNA-LAS-20200710T2000Z"
+        next_plan = plan_at(NOW + timedelta(minutes=35), [parsed])
+        assert not next_plan.deletes
+        assert all(entry.desired.identity != departure.identity for entry in next_plan.creates)
+
+
+@pytest.mark.parametrize("gps_confirmed", [False, True])
+def test_sweep_keeps_only_gps_confirmed_departure_when_fix_is_gone(gps_confirmed):
+    departure_key = "BNA-LAS-20200710T2000Z"
+    block = ParsedBlock(
+        generation="unified",
+        event_id="existing",
+        identity=departure_key,
+        kind="airport_departure",
+        gps_seam=f"JFK-BNA-20200710T0900Z|{departure_key}" if gps_confirmed else "",
+    )
+    arrived = _record(51, 3, 4, "2020-07-10T09:00:00Z", "2020-07-10T11:40:00Z")
+    arrived["last_snapshot"] = {"computed_status": "landed"}
+    plan = build_plan(
+        flight_records=[arrived, _record(52, 4, 5, "2020-07-10T20:00:00Z", "2020-07-10T23:00:00Z")],
+        resolve_airport=lambda i: ResolvedAirport(iata={3: "JFK", 4: "BNA", 5: "LAS"}[i]),
+        meeting_blocks=[],
+        current_blocks=[block],
+        route=_route,
+        now=NOW,
+        home_address=HOME,
+        home_airports=frozenset({"BNA"}),
+    ).plan
+    assert (not plan.deletes) is gps_confirmed
+    assert not any(entry.desired.identity == departure_key for entry in plan.creates)

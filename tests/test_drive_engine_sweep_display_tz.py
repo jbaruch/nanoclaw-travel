@@ -95,7 +95,7 @@ def _stub_live_clients(monkeypatch, reader, state_dir: Path) -> dict:
     # Module-level collaborators of the sweep that touch disk or the network.
     monkeypatch.setattr(reconcile_sweep, "load_verdicts", lambda _now: {})
     monkeypatch.setattr(reconcile_sweep, "load_static_facts", lambda: {})
-    monkeypatch.setattr(reconcile_sweep, "_fresh_live_origin", lambda _now, _age: None)
+    monkeypatch.setattr(reconcile_sweep, "_live_location_fix", lambda _now, _age: None)
     monkeypatch.setattr(reconcile_sweep, "_boarding_block_end_times", lambda *_args, **_kwargs: [])
 
     def capture_meeting_blocks(

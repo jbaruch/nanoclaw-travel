@@ -52,10 +52,10 @@ from engine import AirportInfo, build_reconcile_plan, itinerary_for  # noqa: E40
 # E402: these bundle-local imports resolve only after the bootstrap above.
 from airport_facts_cache import StaticAirport, load_static_facts, store_static_facts  # noqa: E402
 from attendance_source import attendance_desired_blocks  # noqa: E402
-from block_codec import ParsedBlock, parse_block  # noqa: E402
+from block_codec import ParsedBlock, canonical_flight_key, parse_block  # noqa: E402
 from calendar_apply import apply_plan  # noqa: E402
 from drive_decision import load_verdicts, mark_asked, prune, record_drive_time  # noqa: E402
-from flight_identity import DEFAULT_IDENTITY_TOLERANCE, Flight, merge_flights  # noqa: E402
+from flight_identity import DEFAULT_IDENTITY_TOLERANCE, Flight, MergedFlight, merge_flights  # noqa: E402
 from flight_mask import flight_codes, is_flight_event, known_flight_codes  # noqa: E402
 from itinerary import (  # noqa: E402
     CANCELLED,
@@ -94,9 +94,6 @@ RouteFn = Callable[[str, str], "timedelta | None"]
 _TEXT_AIRPORT = re.compile(r"[A-Z]{3} airport")
 
 SWEEP_WINDOW = timedelta(days=14)
-
-# A location arriving during a sweep may be slightly newer than its cycle clock.
-_MAX_LIVE_ORIGIN_FUTURE_MINUTES = 2
 
 # Shadow / dry-run opt-in (#156 R4): plan and render, write nothing. Lets a
 # block-shape change be validated against the production calendar before the
@@ -467,6 +464,7 @@ def build_plan(
     home_address: str | None = None,
     home_airports: frozenset[str] = frozenset(),
     live_origin: str | None = None,
+    live_fix: tuple[datetime, float, float] | None = None,
     tripit_flights: list | None = None,
     boarding_present: Callable | None = None,
     lodging_blocks: list[DesiredBlock] | None = None,
@@ -502,6 +500,55 @@ def build_plan(
             home_airports=home_airports,
             unplaced=normalized.unplaced,
         )
+
+    gps_seams: dict[tuple[str, str], str] = {}
+    existing_seams = {
+        (block.identity, block.kind, block.gps_seam) for block in current_blocks if block.gps_seam
+    }
+
+    def left_terminal(earlier: MergedFlight, later: MergedFlight) -> bool:
+        arrival = earlier.effective_arr
+        if (
+            earlier.arr_airport != later.dep_airport
+            or earlier.status != "landed"
+            or arrival is None
+            or not arrival <= now < later.effective_dep
+        ):
+            return False
+        incoming = canonical_flight_key(earlier)
+        outgoing = canonical_flight_key(later)
+        seam = f"{incoming}|{outgoing}"
+        keys = ((incoming, "airport_arrival"), (outgoing, "airport_departure"))
+        confirmed = any((*key, seam) in existing_seams for key in keys)
+        airport = normalized.airport_info.get(later.dep_airport)
+        if not confirmed and live_fix is not None and airport is not None:
+            captured, lat, lon = live_fix
+            if arrival <= captured < later.effective_dep:
+                _on_path("flight-assist")
+                from phase_markers import at_departure_airport
+
+                confirmed = (
+                    at_departure_airport(
+                        origin_lat=lat, origin_lon=lon, dep_lat=airport.lat, dep_lon=airport.lon
+                    )
+                    is False
+                )
+        if confirmed:
+            gps_seams.update((key, seam) for key in keys)
+        return confirmed
+
+    def adjust_and_mark(blocks, arrival_guards, current, held_legs):
+        if adjust_drives is not None:
+            blocks, charging_holds = adjust_drives(blocks, arrival_guards, current, held_legs)
+        else:
+            charging_holds = []
+        return [
+            replace(block, gps_seam=gps_seams[(block.identity, block.kind)])
+            if (block.identity, block.kind) in gps_seams
+            else block
+            for block in blocks
+        ], charging_holds
+
     result = build_reconcile_plan(
         flights=normalized.flights,
         airport_info=normalized.airport_info,
@@ -513,11 +560,12 @@ def build_plan(
         itinerary=itinerary,
         now=now,
         live_origin=live_origin,
+        left_terminal=left_terminal,
         boarding_present=boarding_present,
         extra_desired=meeting_blocks + list(lodging_blocks or []),
         extra_held=list(held or []) + retained,
         postarrival_meetings=postarrival_meetings,
-        adjust_drives=adjust_drives,
+        adjust_drives=adjust_and_mark,
     )
     plan = replace(
         result.plan,
@@ -912,7 +960,7 @@ def _boarding_block_end_times(calendar, find_events_args, items, byair_calendar_
     return ends
 
 
-def _fresh_live_origin(now: datetime, max_age_minutes: int) -> str | None:
+def _live_location_fix(now: datetime, max_age_minutes: int) -> tuple[datetime, float, float] | None:
     _on_path("flight-assist")
     from state import read_current_location
 
@@ -926,11 +974,11 @@ def _fresh_live_origin(now: datetime, max_age_minutes: int) -> str | None:
     if when.tzinfo is None:
         return None
     age = (now - when.astimezone(UTC)).total_seconds() / 60
-    if age < -_MAX_LIVE_ORIGIN_FUTURE_MINUTES or age > max_age_minutes:
+    if age < 0 or age > max_age_minutes:
         return None
     lat, lng = loc.get("latitude"), loc.get("longitude")
     if isinstance(lat, int | float) and isinstance(lng, int | float):
-        return f"{lat},{lng}"
+        return when, lat, lng
     return None
 
 
@@ -1943,7 +1991,9 @@ def _run_sweep() -> dict:
     )
     current_blocks = [b for b in (parse_block(e) for e in _items(raw)) if b is not None]
 
-    live_origin = _fresh_live_origin(now, MAX_LIVE_ORIGIN_AGE_MINUTES)
+    # Validate freshness against the location read, not the start of the sweep.
+    live_fix = _live_location_fix(datetime.now(UTC), MAX_LIVE_ORIGIN_AGE_MINUTES)
+    live_origin = f"{live_fix[1]},{live_fix[2]}" if live_fix is not None else None
 
     result = build_plan(
         flight_records=records,
@@ -1959,6 +2009,7 @@ def _run_sweep() -> dict:
         home_address=home,
         home_airports=home_airports,
         live_origin=live_origin,
+        live_fix=live_fix,
         held=meeting_held + lodging_held,
         itinerary=itinerary,
         postarrival_meetings=postarrival_meetings,
