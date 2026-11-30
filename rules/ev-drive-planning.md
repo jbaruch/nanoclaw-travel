@@ -6,11 +6,9 @@ description: Supported Tesla planning reads, literal selectors, grounded chargin
 
 # EV Drive Planning
 
-## Required Contract
+## Required Read
 
-Before EV planning, preference intake or relying on scoped provider lookup, read
-`skills/drive-engine/ev-planning-contract.md` in full. Resolve it within this
-plugin. Missing or unreadable content stops the affected action.
+Before EV planning, preference intake or scoped provider lookup, read `skills/drive-engine/ev-planning-contract.md` in full.
 
 ## Authority
 
