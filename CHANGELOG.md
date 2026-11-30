@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.20 — 2026-11-30
+
+- Recognize landside breaks in same-airport flight chains (#401)
+
 ## 0.3.19 — 2026-11-30
 
 - Read the EV planner contract from its skill (#399)
