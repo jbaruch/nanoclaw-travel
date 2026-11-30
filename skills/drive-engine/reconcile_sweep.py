@@ -505,7 +505,11 @@ def build_plan(
         )
 
     sweep_holds = list(held or []) + retained
-    existing_legs = {(block.identity, block.kind) for block in current_blocks}
+    existing_legs = {
+        (block.identity, block.kind)
+        for block in current_blocks
+        if block.end is None or block.end > now
+    }
 
     def left_terminal(earlier: MergedFlight, later: MergedFlight) -> bool:
         arrival = earlier.effective_arr
