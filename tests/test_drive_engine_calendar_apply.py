@@ -237,6 +237,7 @@ def test_update_patches_in_place_never_duplicates():
     # #178: the shift writes state to extendedProperties and a human-only
     # description, migrating a still-description-carried block on its first shift.
     assert comp.patched[0]["extendedProperties"]["private"]["dengine_leg"] == "m1"
+    assert comp.patched[0]["extendedProperties"]["private"]["dengine_gps_seam"] == ""
     assert "<!--dengine:" not in comp.patched[0]["description"]
 
 

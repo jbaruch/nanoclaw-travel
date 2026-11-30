@@ -526,7 +526,8 @@ def build_plan(
         airport = normalized.airport_info.get(later.dep_airport)
         if not confirmed and live_fix is not None and airport is not None:
             captured, lat, lon = live_fix
-            if arrival <= captured <= now:
+            latest_fix = now + timedelta(minutes=_MAX_LIVE_ORIGIN_FUTURE_MINUTES)
+            if arrival <= captured < later.effective_dep and captured <= latest_fix:
                 _on_path("flight-assist")
                 from phase_markers import at_departure_airport
 

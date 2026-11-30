@@ -1056,6 +1056,8 @@ def test_departure_origin_source_is_reported_without_location_values(live_origin
     ("fix_minutes", "latitude", "status", "expected"),
     [
         (5, 35.9, "landed", True),
+        (-1, 35.9, "landed", True),
+        (-3, 35.9, "landed", False),
         (5, 36.1, "landed", False),
         (25, 35.9, "landed", False),
         (None, 35.9, "landed", False),

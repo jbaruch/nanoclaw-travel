@@ -175,9 +175,8 @@ def build_extended_properties(
         _EXT_KEY_ORIGIN: origin,
         _EXT_KEY_DESTINATION: destination,
         _EXT_KEY_ALERTED: serialize_alerted(alerted),
+        _EXT_KEY_GPS_SEAM: gps_seam,
     }
-    if gps_seam:
-        private[_EXT_KEY_GPS_SEAM] = gps_seam
     if window_end is not None:
         private[_EXT_KEY_WINDOW_END] = window_end.isoformat()
     return {"private": private}
