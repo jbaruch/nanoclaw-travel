@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.17 — 2026-11-30
+
+- chore(deps): update dependency ruff to v0.17.6 (#398)
+
 ## 0.3.16 — 2026-11-23
 
 - fix(drive-engine): skip bridges for overlapping meetings (#393)
