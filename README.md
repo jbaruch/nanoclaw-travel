@@ -77,7 +77,7 @@ EV-aware drive planning adds measured-energy charging time and earlier leave-by 
 | Rule | Summary |
 |------|---------|
 | [ev-drive-planning](rules/ev-drive-planning.md) | Scoped Tesla read/estimate lookup, grounded planner inputs and legacy fallback; grants no vehicle operation |
-| [flight-data-locality](rules/flight-data-locality.md) | byAir is the single upstream for flight data; AeroAPI / Flighty / airline-specific APIs forbidden. Travel already booked or flown (past trips, PNRs, costs) comes from `jbaruch/tripit-api`, never from hand-parsing the iCal feed |
+| [flight-data-locality](rules/flight-data-locality.md) | byAir is the single upstream for operational flight status; AeroAPI / Flighty / airline-specific APIs forbidden. Travel already booked or flown (past trips, PNRs, costs) comes from `jbaruch/tripit-api`, never from hand-parsing the iCal feed |
 | [travel-schedule-contract](rules/travel-schedule-contract.md) | Ownership, version and freshness contract for travel-schedule readers |
 
 ## Skills

@@ -4,6 +4,12 @@ alwaysApply: true
 
 # Flight Data Locality
 
+## Scope
+
+This rule governs the operational flight fields and travel history named
+below on Travel-owned surfaces, including their interfaces and exports.
+Seat and fare inventory are outside the flight-status rule.
+
 ## Single Upstream
 
 - byAir is the source of truth for flight status, gate, delay, baggage carousel, and inbound aircraft chain
