@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.24 — 2026-12-04
+
+- fix(travel): Route same-day meetings without lodging (#406)
+
 ## 0.3.23 — 2026-12-04
 
 - docs(travel): Clarify Flight Data Locality scope (#405)
