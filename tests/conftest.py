@@ -120,20 +120,6 @@ def refresh_travel_schedule(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def filter_tripit_bookings():
-    """Load nightly-travel-sync/scripts/filter-tripit-bookings.py.
-
-    Reads JSON from stdin and writes JSON to stdout — no module-level
-    state. Tests intercept stdin via `monkeypatch.setattr('sys.stdin',
-    _FakeStdin(...))`.
-    """
-    return _load(
-        "filter_tripit_bookings_under_test",
-        "skills/nightly-travel-sync/scripts/filter-tripit-bookings.py",
-    )
-
-
-@pytest.fixture
 def check_travel_freshness(tmp_path, monkeypatch):
     """Load nightly-travel-sync/scripts/check-travel-freshness.py with
     SCHEDULE_PATH redirected at a tmp_path-rooted file. Returned tuple

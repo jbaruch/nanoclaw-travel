@@ -38,11 +38,8 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "skills" / "nightly-travel-sync" / "scripts" / "fetch-tripit-emails.py"
-FILTER = REPO_ROOT / "skills" / "nightly-travel-sync" / "scripts" / "filter-tripit-bookings.py"
 
-# The prefix `filter-tripit-bookings.py` matches on, and `check-travel-freshness.py`
-# emits as `subject_prefix`. Duplicated here as a fixture value, not imported —
-# a test that reads the constant it is checking proves nothing.
+# Independent fixture value for the exact forwarded-confirmation prefix.
 TRIPIT_PREFIX = "Baruch, check out your TripIt itinerary for Fwd:"
 
 SYNTH_QUERY = "from:tripit.com after:2026/07/01"
@@ -372,12 +369,11 @@ def test_list_then_get_is_n_plus_one(heartbeat_scripts, gmail_server):
 # --- projection -----------------------------------------------------------
 
 
-def test_projects_the_fields_the_filter_consumes(heartbeat_scripts, gmail_server):
+def test_projects_exact_match_output(heartbeat_scripts, gmail_server):
     gmail_server["messages"] = [_native_message("m1", f"{TRIPIT_PREFIX} DL123")]
     code, out, _ = _run()
     assert code == 0
-    rows = json.loads(out)
-    assert rows == [
+    matches = [
         {
             "id": "m1",
             "from": "TripIt <no-reply@tripit.com>",
@@ -385,6 +381,7 @@ def test_projects_the_fields_the_filter_consumes(heartbeat_scripts, gmail_server
             "date": "2026-07-01T12:00:00+00:00",
         }
     ]
+    assert out == json.dumps({"matches": matches, "count": 1}, indent=2) + "\n"
 
 
 def test_bodies_and_snippets_are_not_projected(heartbeat_scripts, gmail_server):
@@ -392,23 +389,15 @@ def test_bodies_and_snippets_are_not_projected(heartbeat_scripts, gmail_server):
     Nothing downstream reads a body, so none is emitted."""
     gmail_server["messages"] = [_native_message("m1", f"{TRIPIT_PREFIX} DL123")]
     _, out, _ = _run()
-    [row] = json.loads(out)
+    [row] = json.loads(out)["matches"]
     assert "body" not in row and "snippet" not in row
 
 
-def test_empty_window_emits_an_empty_array(heartbeat_scripts, gmail_server):
+def test_empty_window_emits_zero_matches(heartbeat_scripts, gmail_server):
     gmail_server["messages"] = []
     code, out, _ = _run()
     assert code == 0
-    assert json.loads(out) == []
-
-
-def test_output_is_a_single_line_json_array(heartbeat_scripts, gmail_server):
-    """The filter reads a JSON array on stdin — not an object, not multi-line."""
-    gmail_server["messages"] = [_native_message("m1", f"{TRIPIT_PREFIX} DL123")]
-    _, out, _ = _run()
-    assert "\n" not in out.strip()
-    assert isinstance(json.loads(out), list)
+    assert out == '{\n  "matches": [],\n  "count": 0\n}\n'
 
 
 # --- poison defense -------------------------------------------------------
@@ -420,14 +409,14 @@ def test_subject_is_sanitized_before_it_leaves_the_container(heartbeat_scripts, 
     BEFORE it is printed — that is the whole reason the fetch moved in-container
     instead of staying an agent-driven tool call.
     """
-    poisoned = f"{TRIPIT_PREFIX} DL123ϏϏϏϏϏ‌‌‌"
+    poisoned = f"\u200c{TRIPIT_PREFIX} DL123ϏϏϏϏϏ‌‌‌"
     gmail_server["messages"] = [_native_message("m1", poisoned)]
     code, out, _ = _run()
     assert code == 0
-    [row] = json.loads(out)
+    [row] = json.loads(out)["matches"]
     assert "‌" not in row["subject"]  # ZWNJ dropped
     assert row["subject"].count("Ϗ") <= 1  # padding run collapsed
-    # and the real prefix survived, so the filter still matches it
+    # The prefix only matches after the leading ZWNJ is removed.
     assert row["subject"].startswith(TRIPIT_PREFIX)
 
 
@@ -448,7 +437,7 @@ def test_missing_sanitizer_fails_closed(heartbeat_scripts, gmail_server):
     "missing",
     ["google-rest.py", "gmail-ops.py", "gmail-message.py", "sanitize-email-body.py"],
 )
-def test_any_missing_helper_fails_closed(heartbeat_scripts, gmail_server, missing):
+def test_any_missing_helper_fails_closed(heartbeat_scripts, missing):
     (heartbeat_scripts / missing).unlink()
     code, out, err = _run()
     assert code == 2
@@ -456,7 +445,7 @@ def test_any_missing_helper_fails_closed(heartbeat_scripts, gmail_server, missin
     assert missing in err
 
 
-def test_missing_mount_entirely_fails_closed(monkeypatch, gmail_server):
+def test_missing_mount_entirely_fails_closed(monkeypatch):
     """No co-loaded heartbeat tile at all — the message must name the fix."""
     monkeypatch.setenv("NANOCLAW_HEARTBEAT_SCRIPTS", "/nonexistent/synthetic/path")
     code, out, err = _run()
@@ -491,7 +480,7 @@ def test_tier_restricted_exits_two(heartbeat_scripts, gmail_server):
 
 def test_call_failure_exits_nonzero_without_partial_output(heartbeat_scripts, gmail_server):
     """A 5xx means the list is not a sound basis for "no booking found". The
-    probe reports no-match by emitting an empty array, so a partial list would
+    probe reports no-match by emitting a zero count, so a partial list would
     read as a false silence — the one outcome this step exists to prevent.
     """
     gmail_server["status"] = 500
@@ -527,15 +516,13 @@ def test_full_page_signals_truncation(heartbeat_scripts, gmail_server, monkeypat
 
     assert code == fetch_module.EXIT_TRUNCATED
     assert fetch_module.TRUNCATION_MARKER in err
-    # stdout is still real, and still the filter's contract — it is just partial
-    rows = json.loads(out)
-    assert [r["id"] for r in rows] == ["m1", "m2"]
+    assert json.loads(out) == {"matches": [], "count": 0}
 
 
 def test_truncated_empty_result_is_distinguishable_from_a_clean_one(
     heartbeat_scripts, gmail_server, monkeypatch
 ):
-    """THE invariant. Both runs print `[]`; only one of them means
+    """THE invariant. Both runs print zero matches; only one of them means
     "no booking confirmation arrived". If these two were indistinguishable, a
     truncated window would read as silence — and because the window is
     `after:<schedule mtime>`, that silence keeps the schedule stale, which
@@ -543,13 +530,6 @@ def test_truncated_empty_result_is_distinguishable_from_a_clean_one(
     wider -> more truncation -> staler, forever, in silence.
     """
     monkeypatch.setattr(fetch_module, "MAX_RESULTS", 2)
-
-    def _count(stdout: str) -> int:
-        """What Step 3 actually reads: the real filter's verdict."""
-        result = subprocess.run(
-            [sys.executable, str(FILTER)], input=stdout, capture_output=True, text=True, check=True
-        )
-        return json.loads(result.stdout)["count"]
 
     # Truncated: two non-matching messages fill the page, and the confirmation
     # sits behind it — unseen.
@@ -565,13 +545,9 @@ def test_truncated_empty_result_is_distinguishable_from_a_clean_one(
     gmail_server["messages"] = [_native_message("m1", "TripIt Pro alert")]
     clean_code, clean_out, clean_err = _run()
 
-    # The filter — Step 3's only view of the data — cannot tell these apart:
-    # both are a zero match count. One is "no booking arrived"; the other is
-    # "a booking arrived and we didn't look at it".
-    assert _count(truncated_out) == 0
-    assert _count(clean_out) == 0
+    assert truncated_out == clean_out
+    assert json.loads(clean_out) == {"matches": [], "count": 0}
 
-    # So the distinction MUST live outside the data, or the alert is lost:
     assert truncated_code == fetch_module.EXIT_TRUNCATED
     assert clean_code == fetch_module.EXIT_OK
     assert truncated_code != clean_code
@@ -605,10 +581,9 @@ def test_truncation_still_reports_the_matches_it_did_see(
     code, out, _ = _run()
     assert code == fetch_module.EXIT_TRUNCATED
 
-    result = subprocess.run(
-        [sys.executable, str(FILTER)], input=out, capture_output=True, text=True, check=True
-    )
-    assert json.loads(result.stdout)["count"] == 1
+    payload = json.loads(out)
+    assert payload["count"] == 1
+    assert [row["id"] for row in payload["matches"]] == ["m1"]
 
 
 def test_truncation_diagnostic_is_actionable(heartbeat_scripts, gmail_server, monkeypatch):
@@ -626,39 +601,80 @@ def test_empty_window_is_never_truncated(heartbeat_scripts, gmail_server):
     gmail_server["messages"] = []
     code, out, err = _run()
     assert code == fetch_module.EXIT_OK
-    assert json.loads(out) == []
+    assert out == '{\n  "matches": [],\n  "count": 0\n}\n'
     assert fetch_module.TRUNCATION_MARKER not in err
 
 
-# --- end-to-end with the real filter --------------------------------------
+# --- production entrypoint ------------------------------------------------
 
 
-def test_output_feeds_the_real_filter(heartbeat_scripts, gmail_server):
-    """The contract that matters: this script's stdout is the filter's stdin.
-    Runs the REAL filter, unchanged, over the real output."""
-    gmail_server["messages"] = [
-        _native_message("m1", f"{TRIPIT_PREFIX} DL123 BNA-JFK"),
-        _native_message("m2", "TripIt Pro: your flight is delayed"),  # not a confirmation
+@pytest.mark.parametrize(
+    ("status", "full", "match", "exit_code", "diagnostic"),
+    [
+        (200, False, False, 0, ""),
+        (200, False, True, 0, ""),
+        (200, True, False, 3, "WINDOW_TRUNCATED"),
+        (200, True, True, 3, "WINDOW_TRUNCATED"),
+        (401, False, False, 2, "Gmail is unauthenticated — fixture gateway failure"),
+        (403, False, False, 2, "Gmail unavailable at this tier — fixture tier failure"),
+        (500, False, False, 1, "Gmail call failed (OSError: fixture provider failure)"),
+        (500, True, True, 1, "Gmail call failed (OSError: fixture message failure)"),
+    ],
+)
+def test_freshness_fetch_command(heartbeat_scripts, status, full, match, exit_code, diagnostic):
+    messages = [
+        _native_message(
+            f"m{i}", f"\u200c{TRIPIT_PREFIX} DL123" if match and i == 0 else "Pro alert"
+        )
+        for i in range(fetch_module.MAX_RESULTS if full else 2)
     ]
-    _, out, _ = _run()
+
+    with (heartbeat_scripts / "google-rest.py").open("a") as helper:
+        helper.write(f"""
+_MESSAGES = {messages!r}
+
+
+def surface_url(surface, path):
+    return path
+
+
+def google_request(method, url, *, params):
+    if url == "users/me/messages":
+        assert params["q"] == {SYNTH_QUERY!r}
+        if {status} == 401:
+            raise GatewayNotInjecting("fixture gateway failure")
+        if {status} == 403:
+            raise TierAccessRestricted("fixture tier failure")
+        if {status} == 500 and not {match!r}:
+            raise OSError("fixture provider failure")
+        return {{"messages": [{{"id": row["id"]}} for row in _MESSAGES[:params["maxResults"]]]}}
+    if {status} == 500 and url.endswith("/m1"):
+        raise OSError("fixture message failure")
+    return next(row for row in _MESSAGES if url.endswith("/" + row["id"]))
+""")
 
     result = subprocess.run(
-        [sys.executable, str(FILTER)], input=out, capture_output=True, text=True, check=True
+        [sys.executable, str(SCRIPT), SYNTH_QUERY],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
     )
-    payload = json.loads(result.stdout)
-    assert payload["count"] == 1
-    assert payload["matches"][0]["subject"] == f"{TRIPIT_PREFIX} DL123 BNA-JFK"
-    assert payload["matches"][0]["id"] == "m1"
 
-
-def test_no_confirmation_in_window_yields_a_silent_zero(heartbeat_scripts, gmail_server):
-    """Step 3 alerts only on count >= 1; other tripit.com mail must not fire it."""
-    gmail_server["messages"] = [
-        _native_message("m1", "TripIt Pro: your flight is delayed"),
-        _native_message("m2", "Check out these travel deals"),
-    ]
-    _, out, _ = _run()
-    result = subprocess.run(
-        [sys.executable, str(FILTER)], input=out, capture_output=True, text=True, check=True
-    )
-    assert json.loads(result.stdout)["count"] == 0
+    assert result.returncode == exit_code
+    if diagnostic:
+        assert diagnostic in result.stderr
+    else:
+        assert result.stderr == ""
+    if status == 200:
+        expected_match = {
+            "id": "m0",
+            "from": "TripIt <no-reply@tripit.com>",
+            "subject": f"{TRIPIT_PREFIX} DL123",
+            "date": "2026-07-01T12:00:00+00:00",
+        }
+        expected = {"matches": [expected_match] if match else [], "count": int(match)}
+        assert result.stdout == json.dumps(expected, indent=2) + "\n"
+    else:
+        assert result.stdout == ""
+        assert "WINDOW_TRUNCATED" not in result.stderr
