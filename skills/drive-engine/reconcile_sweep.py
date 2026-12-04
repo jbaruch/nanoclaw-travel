@@ -438,17 +438,19 @@ def meeting_anchor(itinerary: Itinerary, at: datetime) -> tuple[str | None, str 
 
     `position_at` falls back to the trip-city centroid on an arrival day before
     nominal check-in. When the trip's ground period has addressable lodging that
-    is the anchor instead (#350). With no addressable lodging the meeting anchor
-    is unresolved (#356): a trip's city describes the trip, not a place to drive
-    from. Between stays no later hotel is guessed. The general itinerary fallback
-    remains available to its other consumers.
+    is the anchor instead (#350). A lodging-free airport stop uses its arrival
+    airport. Otherwise a trip's city describes the trip, not a place to drive
+    from (#356). Between stays no later hotel is guessed.
     """
     anchor = itinerary.position_at(at)
     if anchor.source == TRIP_LOCATION:
         lodging = itinerary.addressable_lodging_in_period(at)
-        if lodging is None:
-            return None, "trip has no addressable lodging — meeting anchor unresolved"
-        anchor = lodging
+        if lodging is not None:
+            return lodging.address, lodging.detail
+    if (stop := itinerary.airport_stop_at(at)) is not None:
+        return f"{stop.airport} airport", None
+    if anchor.source == TRIP_LOCATION:
+        return None, "trip has no addressable lodging — meeting anchor unresolved"
     return anchor.address, anchor.detail
 
 
@@ -1838,9 +1840,15 @@ def _run_sweep() -> dict:
     meeting_held: list[HeldLeg] = []
     operator_zone: str | None = None
     postarrival_meetings: list[PostarrivalMeeting] = []
+    # Once the venue event ends it still supplies the origin of the upcoming
+    # flight's drive. Read back to landing only for a current airport stop.
+    airport_stop = itinerary.airport_stop_at(now)
     try:
         events = exclude_drive_block_events(
-            CalendarFetcher().fetch_window(time_min=now, time_max=now + SWEEP_WINDOW)
+            CalendarFetcher().fetch_window(
+                time_min=airport_stop.landed if airport_stop else now,
+                time_max=now + SWEEP_WINDOW,
+            )
         )
     except (GoogleCalendarError, urllib.error.URLError):
         if home:

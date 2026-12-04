@@ -183,7 +183,16 @@ def _legs_unknowable(meeting) -> bool:
     )
 
 
-def _hold(skipped: list[str], held: list[HeldLeg], meeting, leg, kind: str, reason: str) -> None:
+def _hold(
+    skipped: list[str],
+    held: list[HeldLeg],
+    meeting,
+    leg,
+    kind: str,
+    reason: str,
+    *,
+    bridge_rejected: bool = False,
+) -> None:
     """Record a meeting leg that exists but could not be computed (#334)."""
     skipped.append(reason)
     held.append(
@@ -193,6 +202,7 @@ def _hold(skipped: list[str], held: list[HeldLeg], meeting, leg, kind: str, reas
             summary=f"Drive: {meeting.summary}",
             when=leg.arrive_by or leg.depart_after,
             reason=reason,
+            bridge_rejected=bridge_rejected,
             not_before=leg.depart_after
             or (
                 leg.arrive_by - timedelta(seconds=leg.gap_seconds)
@@ -388,6 +398,10 @@ def meeting_desired_blocks(
             if drive <= MIN_MEETING_DRIVE:
                 skipped.append(f"{tag}: route at or below one minute — no drive")
                 continue
+
+            gap = getattr(leg, "gap_seconds", None)
+            # Carry the measured gap evidence through any earlier policy hold.
+            exceeded_gap = gap if isinstance(gap, int) and drive.total_seconds() > gap else None
             road_trip = drive > max_reasonable_drive and meeting.meeting_id not in presence
             if road_trip:
                 minutes = int(drive.total_seconds() // 60)
@@ -405,20 +419,24 @@ def meeting_desired_blocks(
                         kind,
                         f"{tag}: {minutes}min drive and no flight or train in TripIt "
                         "— a missing booking?",
+                        bridge_rejected=exceeded_gap is not None,
                     )
                     continue
 
             if leg.direction != "return" and meeting.meeting_id in prep_unavailable:
                 _hold(
-                    skipped, held, meeting, leg, kind, f"{tag}: talk-prep Prep window unavailable"
+                    skipped,
+                    held,
+                    meeting,
+                    leg,
+                    kind,
+                    f"{tag}: talk-prep Prep window unavailable",
+                    bridge_rejected=exceeded_gap is not None,
                 )
                 continue
 
-            # Bridge leg: the drive must fit the gap between two consecutive
-            # meetings. A drive longer than the gap can't be made (the "5h drive
-            # inside a 45-min gap" case, #85) — suppress rather than create it.
-            gap = getattr(leg, "gap_seconds", None)
-            if isinstance(gap, int) and drive.total_seconds() > gap:
+            # A timed bridge must fit between the two meetings (#85).
+            if exceeded_gap is not None:
                 _hold(
                     skipped,
                     held,
@@ -426,7 +444,8 @@ def meeting_desired_blocks(
                     leg,
                     kind,
                     f"{tag}: {int(drive.total_seconds() // 60)}min drive exceeds the "
-                    f"{gap // 60}min gap — suppressed",
+                    f"{exceeded_gap // 60}min gap — suppressed",
+                    bridge_rejected=True,
                 )
                 continue
 

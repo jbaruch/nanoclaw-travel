@@ -20,11 +20,11 @@ sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
 sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
 
 from block_codec import GEN_UNIFIED, ParsedBlock, canonical_flight_key  # noqa: E402
-from engine import AirportInfo, build_reconcile_plan  # noqa: E402
+from engine import AirportInfo, build_reconcile_plan, itinerary_for  # noqa: E402
 from flight_identity import BYAIR, Flight, merge_flights  # noqa: E402
 from flight_mask import is_flight_event, known_flight_codes  # noqa: E402
 from itinerary import Itinerary  # noqa: E402
-from meeting_source import ROAD_TRIP_MAX, meeting_desired_blocks  # noqa: E402
+from meeting_source import ROAD_TRIP_MAX, booked_trips, meeting_desired_blocks  # noqa: E402
 from postarrival import (  # noqa: E402
     FlightGuard,
     PostarrivalMeeting,
@@ -763,6 +763,286 @@ def _scan_plan(
 
 def _created_kinds(result, identity):
     return {b.kind for b in _created(result) if b.identity == identity}
+
+
+@pytest.mark.parametrize("split_chains", [False, True])
+@pytest.mark.parametrize(
+    ("continuation", "sweep"),
+    [
+        (kind, sweep)
+        for kind in ("single", "bridge", "held", "same-venue", "via-airport")
+        for sweep in ("initial", "history")
+    ]
+    + [
+        ("bridge", sweep)
+        for sweep in (
+            "route-unavailable",
+            "gap-exceeded",
+            "booked-gap-exceeded",
+            "wrong-origin",
+            "duplicate-origin",
+            "airport-route-unavailable",
+            "duplicate-airport-route-unavailable",
+            "gap-and-airport-route-unavailable",
+            "late-airport-route-unavailable",
+            "missing-airport-route-unavailable",
+        )
+    ],
+)
+def test_december_day_trip_routes_via_the_venue_without_using_trip_city(
+    split_chains, continuation, sweep
+):
+    landing = datetime.fromisoformat("2025-12-15T09:45:00-08:00")
+    start = landing.replace(hour=17, minute=0)
+    end = start.replace(hour=18 if continuation == "via-airport" else 20)
+    departure = start.replace(hour=22, minute=40)
+    inbound_departure = datetime.fromisoformat("2025-12-15T06:30:00-06:00")
+    schedule = [
+        {"type": "Trip", "start": "2025-12-15", "end": "2025-12-16", "location": "Seattle, WA"},
+        {
+            "type": "Flight",
+            "summary": "WN1 BNA to SEA",
+            "start": inbound_departure.isoformat(),
+            "end": landing.isoformat(),
+        },
+    ]
+    flights = [
+        replace(
+            _flight(),
+            arr_airport="SEA",
+            trip_id=1,
+            scheduled_dep=inbound_departure,
+            scheduled_arr=landing,
+        ),
+        replace(
+            _flight(),
+            dep_airport="SEA",
+            arr_airport="ATL",
+            trip_id=2 if split_chains else 1,
+            byair_flight_id=2,
+            code="DL567",
+            scheduled_dep=departure,
+            scheduled_arr=departure + timedelta(hours=5),
+        ),
+        replace(
+            _flight(),
+            dep_airport="ATL",
+            arr_airport="BNA",
+            trip_id=2 if split_chains else 1,
+            byair_flight_id=3,
+            code="DL42",
+            scheduled_dep=departure + timedelta(hours=7),
+            scheduled_arr=departure + timedelta(hours=8),
+        ),
+    ]
+    home_airports = frozenset({"BNA"})
+    merged = merge_flights(flights)
+    itinerary = itinerary_for(merged, schedule, home_address=HOME, home_airports=home_airports)
+    airport = "SEA airport"
+    venue = "Meeting Venue"
+    second_venue = venue if continuation == "same-venue" else "Second Meeting Venue"
+    second_start = end + timedelta(minutes=100 if continuation == "via-airport" else 10)
+    second_end = second_start + timedelta(minutes=30)
+    events = [_gcal_event("meetup", start, end, venue)]
+    if continuation != "single":
+        events.append(_gcal_event("second", second_start, second_end, second_venue))
+
+    def route(origin, destination):
+        assert "Seattle, WA" not in (origin, destination)
+        if (origin, destination) == (venue, second_venue):
+            return timedelta(minutes=25 if continuation == "held" else 5)
+        if origin == "Second Meeting Venue" and destination == airport:
+            return timedelta(minutes=40)
+        return timedelta(minutes=25)
+
+    def plan(now, current_blocks, route=route):
+        meetings = scan(
+            events,
+            now=now,
+            home_address=HOME,
+            anchor_for=lambda at: meeting_anchor(itinerary, at),
+        )
+        blocks, skipped, held = meeting_desired_blocks(
+            meetings, route=route, booked=booked_trips(schedule)
+        )
+        if sweep == "booked-gap-exceeded" and current_blocks:
+            assert any(
+                "second bridge" in note and "flight or train covers it" in note for note in skipped
+            )
+            assert not any(leg.key == ("second", "meeting_outbound") for leg in held)
+            assert any(b.identity == "second" and b.kind == "meeting_return" for b in blocks)
+        result = build_reconcile_plan(
+            flights=flights,
+            airport_info=_info("BNA", "SEA", "ATL"),
+            current_blocks=current_blocks,
+            route=route,
+            now=now,
+            itinerary=itinerary,
+            extra_desired=blocks,
+            extra_held=held,
+            postarrival_meetings=postarrival_meetings_from(meetings, now=now),
+        )
+        assert not any("no addressable lodging" in note for note in (*skipped, *result.skipped))
+        return result
+
+    def as_current(block: DesiredBlock) -> ParsedBlock:
+        return ParsedBlock(
+            generation=GEN_UNIFIED,
+            event_id=f"{block.kind}-{block.identity}",
+            identity=block.identity,
+            kind=block.kind,
+            anchor=block.anchor,
+            baseline_seconds=block.baseline_seconds,
+            origin=block.origin,
+            destination=block.destination,
+            start=block.start,
+            end=block.end,
+        )
+
+    cutoff = departure - timedelta(hours=1)
+    stale = ParsedBlock(
+        generation=GEN_UNIFIED,
+        event_id="old-city-drive",
+        identity=canonical_flight_key(
+            next(flight for flight in merged if flight.dep_airport == "SEA")
+        ),
+        kind="airport_departure",
+        anchor=cutoff,
+        baseline_seconds=1500,
+        origin="Seattle, WA",
+        destination=airport,
+    )
+    result = plan(landing - timedelta(days=1), [])
+    reached_second = continuation in {"bridge", "same-venue", "via-airport"}
+    meeting_drives = [b for b in _created(result) if b.kind.startswith("meeting_")]
+    expected_inbound = {(airport, venue)}
+    if continuation == "bridge":
+        expected_inbound.add((venue, second_venue))
+    elif continuation == "via-airport":
+        expected_inbound.add((airport, second_venue))
+    assert {(b.origin, b.destination) for b in meeting_drives if b.kind == "meeting_outbound"} == (
+        expected_inbound
+    )
+    if continuation == "held":
+        assert any(item.key == ("second", "meeting_outbound") for item in result.held)
+        assert "meeting_return" not in _created_kinds(result, "second")
+        assert not any(item.key == ("second", "meeting_return") for item in result.held)
+    if sweep != "initial":
+        existing = [as_current(block) for block in meeting_drives]
+        if sweep == "history":
+            # Follow drives already written, not fresh routes to ended meetings.
+            last_end = second_end if continuation != "single" else end
+            result = plan(last_end + timedelta(minutes=15), [stale, *existing])
+        else:
+            bridge = next(b for b in existing if b.identity == "second")
+            if sweep == "wrong-origin":
+                existing.remove(bridge)
+                bridge = replace(bridge, origin="Old Meeting Venue")
+                existing.append(bridge)
+            if sweep == "duplicate-origin":
+                existing.append(
+                    replace(
+                        bridge,
+                        event_id="stale-bridge",
+                        origin="Old Meeting Venue",
+                        start=landing - timedelta(minutes=15),
+                    )
+                )
+            existing_return = replace(
+                bridge,
+                event_id="second-return",
+                kind="meeting_return",
+                anchor=second_end,
+                origin=second_venue,
+                destination=airport,
+                start=second_end,
+                end=second_end + timedelta(minutes=40),
+                baseline_seconds=2400,
+            )
+            gap_exceeded = "gap" in sweep
+            airport_route_unavailable = sweep.endswith("airport-route-unavailable")
+            reached_second = not gap_exceeded and sweep != "wrong-origin"
+            selected_venue = second_venue if reached_second else venue
+            prior_departure = stale
+            if airport_route_unavailable:
+                prior_departure = as_current(
+                    next(b for b in _created(result) if b.identity == stale.identity)
+                )
+                assert prior_departure.origin == second_venue
+                if sweep.startswith("late"):
+                    prior_departure = replace(prior_departure, end=cutoff + timedelta(minutes=5))
+                if sweep.startswith("duplicate"):
+                    existing.extend(
+                        (
+                            replace(prior_departure, event_id=stale.event_id, origin=stale.origin),
+                            replace(
+                                prior_departure,
+                                event_id="late-departure",
+                                end=cutoff + timedelta(minutes=5),
+                            ),
+                            replace(
+                                prior_departure,
+                                event_id="finished-departure",
+                                start=landing,
+                                end=landing + timedelta(minutes=40),
+                            ),
+                        )
+                    )
+            if not sweep.startswith("missing"):
+                existing.append(prior_departure)
+
+            def recheck_route(origin, destination):
+                if (origin, destination) == (venue, second_venue):
+                    if sweep == "booked-gap-exceeded":
+                        return timedelta(hours=4)
+                    return timedelta(minutes=25) if gap_exceeded else None
+                if airport_route_unavailable and (origin, destination) == (selected_venue, airport):
+                    return None
+                return route(origin, destination)
+
+            result = plan(landing + timedelta(hours=2), [*existing, existing_return], recheck_route)
+            deleted = {d.event_id for d in result.plan.deletes}
+            assert existing_return.event_id in deleted
+            assert not any(b.kind == "meeting_return" for b in _created(result))
+            if sweep == "duplicate-origin":
+                assert "stale-bridge" in deleted
+            assert (bridge.event_id not in deleted) == reached_second
+            assert any(leg.key == ("second", "meeting_outbound") for leg in result.held) == (
+                reached_second
+            )
+            assert not any(leg.key == ("second", "meeting_return") for leg in result.held)
+            if airport_route_unavailable:
+                unsafe_prior = gap_exceeded or sweep.startswith("late")
+                if sweep.startswith("duplicate"):
+                    assert deleted == {
+                        existing_return.event_id,
+                        stale.event_id,
+                        "late-departure",
+                        "finished-departure",
+                    }
+                assert not result.plan.updates
+                assert not any(b.identity == prior_departure.identity for b in _created(result))
+                assert (prior_departure.event_id in deleted) == unsafe_prior
+                assert any(
+                    leg.key == (prior_departure.identity, prior_departure.kind)
+                    for leg in result.held
+                ) == (not unsafe_prior)
+                assert any("origin route failed" in note for note in result.skipped)
+                return
+        assert [update.event_id for update in result.plan.updates] == [stale.event_id]
+    changed = _created(result) + [update.desired for update in result.plan.updates]
+    (returning,) = [
+        block
+        for block in changed
+        if block.destination == airport and block.kind == "airport_departure"
+    ]
+    assert returning.origin == (second_venue if reached_second else venue)
+    assert returning.start >= (second_end if reached_second else end)
+    assert returning.start == cutoff - timedelta(minutes=40 if returning.origin != venue else 25)
+    assert returning.end == cutoff
+    selected = "second" if reached_second else "meetup"
+    assert not any(leg.key == (selected, "meeting_return") for leg in result.held)
+    assert not any(b.identity == selected and b.kind == "meeting_return" for b in changed)
 
 
 def test_scan_declined_meeting_keeps_airport_to_lodging():

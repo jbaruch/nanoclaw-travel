@@ -17,15 +17,15 @@ Three defect classes from the design collapse into this one diff:
 
 A leg the engine could not compute this sweep — its route failed, its position
 was unresolved, its drive came out implausible, or its drive window has passed —
-is HELD, not gone (#334). Its existing blocks are left exactly as they are:
-neither updated nor orphan-deleted. Only a leg that no longer exists (the flight
-or meeting is gone, or a deliberate suppression such as a trivial drive) lets
-its block be deleted. A provider blip used to read as "this drive no longer
-exists" and deleted thirteen correct blocks in one sweep.
+is HELD, not gone (#334). Its existing blocks are neither updated nor
+orphan-deleted, except individual copies known to be stale. A provider blip
+used to read as "this drive no longer exists" and deleted thirteen correct
+blocks in one sweep.
 """
 
 from __future__ import annotations
 
+from collections.abc import Set
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -96,6 +96,8 @@ class HeldLeg:
     # An overlap notice (#391): the plan without the overlap, for a landing
     # that proves one of its meetings unreachable.
     resolved: tuple[DesiredBlock | HeldLeg, ...] = ()
+    # A measured bridge exceeded its gap, not a transient routing failure.
+    bridge_rejected: bool = False
 
     @property
     def key(self) -> tuple[str, str]:
@@ -283,13 +285,15 @@ def plan_reconcile(
     current: list[ParsedBlock],
     *,
     held: frozenset[tuple[str, str]] = frozenset(),
+    unheld_event_ids: Set[str] = frozenset(),
     now: datetime | None = None,
 ) -> ReconcilePlan:
     """Diff desired legs against current calendar blocks (#156 G1 / G7 / R4).
 
     `held` are the `(identity, kind)` keys
     of legs that exist but could not be computed this sweep (`HeldLeg`): their
-    current unified blocks are neither updated nor deleted. With `now`, a
+    current unified blocks are neither updated nor deleted, except events
+    excluded from the hold by `unheld_event_ids`. With `now`, a
     unified block whose drive is behind the operator (`_done_by`) is history
     and is never orphan-deleted: a meeting that ended drops out of the calendar fetch, and
     its drive stays where it happened. Pure and deterministic: output action
@@ -336,13 +340,16 @@ def plan_reconcile(
 
     # Unified orphans: current unified blocks with no desired leg. A held leg
     # still exists, so its blocks are not orphans (#334).
-    for (identity, kind), blocks in unified_by_key.items():
-        if (identity, kind) not in desired_keys and (identity, kind) not in held:
-            for block in blocks:
-                done_by = _done_by(block)
-                if now is not None and done_by is not None and done_by < now:
-                    continue  # history, not an orphan
-                deletes.append(Delete(block.event_id, "orphan: no desired leg"))
+    for key, blocks in unified_by_key.items():
+        if key in desired_keys:
+            continue
+        for block in blocks:
+            if key in held and block.event_id not in unheld_event_ids:
+                continue
+            done_by = _done_by(block)
+            if now is not None and done_by is not None and done_by < now:
+                continue  # history, not an orphan
+            deletes.append(Delete(block.event_id, "orphan: no desired leg"))
 
     return ReconcilePlan(
         creates=tuple(creates),

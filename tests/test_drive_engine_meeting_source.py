@@ -173,6 +173,18 @@ def test_bridge_drive_longer_than_gap_is_suppressed():
     assert any("exceeds the" in s and "gap" in s for s in skipped)
 
 
+def test_booked_travel_suppresses_long_bridge_without_holding_it():
+    m = FakeMeeting(
+        "m1",
+        "Second meeting",
+        (FakeLeg("bridge", "Venue A", "Venue B", arrive_by=_dt(9), gap_seconds=10 * 60),),
+    )
+    booked = [(_dt(5), _dt(7))]
+    blocks, skipped, held = meeting_desired_blocks([m], route=const_route(5 * 60), booked=booked)
+    assert blocks == [] and held == []
+    assert any("flight or train covers it" in note for note in skipped)
+
+
 def test_bridge_drive_within_gap_is_kept():
     m = FakeMeeting(
         "m1",

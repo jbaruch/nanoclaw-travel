@@ -117,6 +117,13 @@ class Position:
 
 
 @dataclass(frozen=True)
+class AirportStop:
+    airport: str
+    landed: datetime
+    departs: datetime
+
+
+@dataclass(frozen=True)
 class AttendanceScope:
     """Row-2 occurrence dates opt in to checkout-aware base availability."""
 
@@ -720,6 +727,31 @@ class Itinerary:
         if self._is_home(period, at):
             return self._home_position()
         return Position(None, UNRESOLVED, "no currently available lodging base")
+
+    def airport_stop_at(self, at: datetime) -> AirportStop | None:
+        """A short away stop, bounded by flights into and out of the same airport.
+
+        A booked stay (even without an address), a prior lodging anchor, and
+        home all take precedence. A trip label alone does not establish a stop.
+        """
+        position = self.position_at(at)
+        period = self._periods[self._period_index(at)]
+        if (
+            position.source not in {TRIP_LOCATION, UNRESOLVED}
+            or period.stays
+            or period.airport is None
+            or period.start is None
+            or period.end is None
+            or not period.contains(at)
+            or period.end - period.start >= timedelta(days=1)
+        ):
+            return None
+        if not any(
+            flight.departs == period.end and flight.origin == period.airport
+            for flight in self._transports
+        ):
+            return None
+        return AirportStop(period.airport, period.start, period.end)
 
     def lodging_checked_out(self, at: datetime) -> bool:
         """Positive released-room evidence, never an absence-based inference."""
