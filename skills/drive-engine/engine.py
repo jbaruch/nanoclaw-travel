@@ -310,28 +310,53 @@ def _departure_stop(leg: ConcreteLeg, itinerary: Itinerary) -> AirportStop | Non
     return None
 
 
-def _can_hold_stop_departure(
+def _retain_matching_blocks(
+    blocks: Sequence[ParsedBlock],
+    fits: Callable[[ParsedBlock], bool],
+    unheld_event_ids: set[str],
+) -> bool:
+    """Report whether a hold has a usable block and let stale copies be deleted."""
+    matching = False
+    for block in blocks:
+        if fits(block):
+            matching = True
+        elif block.event_id is not None:
+            unheld_event_ids.add(block.event_id)
+    return matching
+
+
+def _hold_stop_departure(
     leg: ConcreteLeg,
     meeting: PostarrivalMeeting,
     current: Sequence[ParsedBlock],
     now: datetime,
+    unheld_event_ids: set[str],
 ) -> bool:
-    """Keep a prior departure only if it still serves the selected venue path."""
-    assert leg.anchor is not None and leg.dest_airport is not None
-    key = (leg_identity(leg), "airport_departure")
+    """Keep only prior departures still usable from the selected venue."""
+    cutoff = leg.anchor
+    assert cutoff is not None and leg.dest_airport is not None
     airport = _airport_place(leg.dest_airport)
-    # With no actionable block the ordinary hold still reports the missing drive.
-    return all(
-        block.start is not None
-        and block.end is not None
-        and meeting.end <= block.start <= block.end <= leg.anchor
-        and same_place(block.origin, meeting.location)
-        and same_place(block.destination, airport)
-        for block in current
-        if block.generation == GEN_UNIFIED
-        and (block.identity, block.kind) == key
-        and (block.anchor is None or block.anchor >= now)
-    )
+    key = (leg_identity(leg), "airport_departure")
+    prior = [
+        b
+        for b in current
+        if b.generation == GEN_UNIFIED
+        and (b.identity, b.kind) == key
+        and (b.anchor is None or b.anchor >= now)
+    ]
+
+    def fits(block: ParsedBlock) -> bool:
+        return (
+            block.start is not None
+            and block.end is not None
+            and block.end > now
+            and meeting.end <= block.start < block.end <= cutoff
+            and same_place(block.origin, meeting.location)
+            and same_place(block.destination, airport)
+        )
+
+    # With no prior block, the ordinary hold still reports the missing drive.
+    return not prior or _retain_matching_blocks(prior, fits, unheld_event_ids)
 
 
 def _stop_departure_path(
@@ -343,8 +368,9 @@ def _stop_departure_path(
     held_by_key: dict[tuple[str, str], HeldLeg],
     current: Sequence[ParsedBlock],
     now: datetime,
+    unheld_event_ids: set[str],
 ) -> tuple[PostarrivalMeeting | None, set[tuple[str, str]]]:
-    """Find the last reached meeting and the off-path keys reconcile must drop."""
+    """Find the last reached meeting and mark off-path keys and held copies."""
     assert leg.anchor is not None
     stop = _departure_stop(leg, itinerary)
     if stop is None:
@@ -370,12 +396,12 @@ def _stop_departure_path(
         if hold is not None:
             active = [b for b in existing if b.end is None or b.end > now]
             if active:
-                # A hold retains every active block at this key, not just the
-                # first one that matches the venue path.
-                if not hold.bridge_rejected and all(fits(b) for b in active):
-                    return True
                 if kind != "meeting_outbound" or hold.not_before is None:
-                    return False
+                    return all(fits(b) for b in active)
+                if not hold.bridge_rejected and _retain_matching_blocks(
+                    active, fits, unheld_event_ids
+                ):
+                    return True
                 suppressed.add(key)
         # Completed drives can still prove the path even after scan stops
         # emitting them or when conflicting future bridges are dropped.
@@ -392,7 +418,7 @@ def _stop_departure_path(
             if (
                 start is None
                 or end is None
-                or not earliest <= start <= end <= meeting.start
+                or not earliest <= start < end <= meeting.start
                 or not same_place(block.destination, meeting.location)
             ):
                 return False
@@ -428,20 +454,20 @@ def _stop_departure_path(
         if meeting.start < earliest:
             continue
         origin = last.location if last else airport
-        if (
+        tight_continuation = (
             last is not None
-            and same_place(origin, meeting.location)
             and (meeting.start - earliest).total_seconds() <= DEFAULT_TIGHT_GAP_SECONDS
-        ):
+        )
+        if tight_continuation and same_place(origin, meeting.location):
             last = meeting  # The accepted same-venue continuation needs no drive.
             continue
         if reaches(meeting, earliest, origin, last):
             last = meeting
         else:
             hold = held_by_key.get((meeting.identity, "meeting_outbound"))
-            if hold is not None and hold.not_before is not None:
-                # A bridge hold has a source-proved lower bound, unlike a
-                # generic past-meeting hold. No accepted drive reaches its venue.
+            if tight_continuation or (hold is not None and hold.not_before is not None):
+                # A rejected bridge may have no hold at all (e.g. booked travel).
+                # With no accepted path to the venue, its return cannot run.
                 suppressed.add((meeting.identity, "meeting_return"))
     return last, suppressed
 
@@ -584,8 +610,8 @@ def build_reconcile_plan(
 
     A leg that could not be computed — no resolvable position, a failed or
     implausible route, a drive window already past — is held, never dropped: its
-    existing block stays as it is. Only a deliberately suppressed leg (a trivial
-    drive) leaves the desired set, so its block is deleted.
+    existing block stays as it is unless it no longer fits the venue path. A
+    deliberately suppressed leg (e.g. a trivial drive) leaves the desired set.
 
     `route` runs to completion — there is no routing deadline (#211). A hung
     provider is bounded by the maps client's own per-call timeout (a failed leg
@@ -610,6 +636,7 @@ def build_reconcile_plan(
     guards: list[FlightGuard] = []
     arrivals: dict[tuple[str, datetime], FlightGuard] = {}
     suppressed_meeting_keys: set[tuple[str, str]] = set()
+    unheld_event_ids: set[str] = set()
     held_by_key = {item.key: item for item in extra_held or ()}
 
     for chain in chains:
@@ -660,6 +687,7 @@ def build_reconcile_plan(
                     held_by_key,
                     current_blocks,
                     now,
+                    unheld_event_ids,
                 )
                 suppressed_meeting_keys.update(suppressed)
                 if meeting is None:
@@ -733,7 +761,9 @@ def build_reconcile_plan(
                     meeting=meeting,
                 )
                 if hold and meeting is not None:
-                    hold = _can_hold_stop_departure(concrete, meeting, current_blocks, now)
+                    hold = _hold_stop_departure(
+                        concrete, meeting, current_blocks, now, unheld_event_ids
+                    )
             else:  # AIRPORT_ARRIVAL
                 flight = planned.from_flight
                 if flight is None:
@@ -780,6 +810,8 @@ def build_reconcile_plan(
         else:
             safe_desired.append(block)
     desired = safe_desired
+    # Blocks marked for deletion cannot establish a meeting or EV continuation.
+    usable_current = [b for b in current_blocks if b.event_id not in unheld_event_ids]
 
     if guards:
 
@@ -801,13 +833,13 @@ def build_reconcile_plan(
             lodging_lookup=lodging_lookup,
             fallback_lookup=fallback_lookup,
             route=route,
-            current_blocks=current_blocks,
+            current_blocks=usable_current,
         )
         skipped.extend(post_diags)
 
     if adjust_drives is not None:
         desired, charging_held = adjust_drives(
-            desired, [(guard.guard_start, guard.ready_at) for guard in guards], current_blocks, held
+            desired, [(guard.guard_start, guard.ready_at) for guard in guards], usable_current, held
         )
         held.extend(charging_held)
 
@@ -842,7 +874,9 @@ def build_reconcile_plan(
     desired = available_desired
 
     held_keys = frozenset(leg.key for leg in held)
-    plan = plan_reconcile(desired, current_blocks, held=held_keys, now=now)
+    plan = plan_reconcile(
+        desired, current_blocks, held=held_keys, unheld_event_ids=unheld_event_ids, now=now
+    )
     return EngineResult(
         plan=plan, skipped=tuple(skipped), held=tuple(held), origin_sources=tuple(origin_sources)
     )
