@@ -310,17 +310,41 @@ def _departure_stop(leg: ConcreteLeg, itinerary: Itinerary) -> AirportStop | Non
     return None
 
 
+def _can_hold_stop_departure(
+    leg: ConcreteLeg,
+    meeting: PostarrivalMeeting,
+    current: Sequence[ParsedBlock],
+    now: datetime,
+) -> bool:
+    """Keep a prior departure only if it still serves the selected venue path."""
+    assert leg.anchor is not None and leg.dest_airport is not None
+    key = (leg_identity(leg), "airport_departure")
+    airport = _airport_place(leg.dest_airport)
+    # With no actionable block the ordinary hold still reports the missing drive.
+    return all(
+        block.start is not None
+        and block.end is not None
+        and meeting.end <= block.start <= block.end <= leg.anchor
+        and same_place(block.origin, meeting.location)
+        and same_place(block.destination, airport)
+        for block in current
+        if block.generation == GEN_UNIFIED
+        and (block.identity, block.kind) == key
+        and (block.anchor is None or block.anchor >= now)
+    )
+
+
 def _stop_departure_path(
     leg: ConcreteLeg,
     itinerary: Itinerary,
     arrivals: dict[tuple[str, datetime], FlightGuard],
     meetings: list[PostarrivalMeeting],
     desired: Sequence[DesiredBlock],
-    held_bridges: set[str],
+    held_by_key: dict[tuple[str, str], HeldLeg],
     current: Sequence[ParsedBlock],
     now: datetime,
-) -> tuple[PostarrivalMeeting | None, set[str]]:
-    """Find the last reached meeting and rejected held continuations."""
+) -> tuple[PostarrivalMeeting | None, set[tuple[str, str]]]:
+    """Find the last reached meeting and the off-path keys reconcile must drop."""
     assert leg.anchor is not None
     stop = _departure_stop(leg, itinerary)
     if stop is None:
@@ -329,24 +353,70 @@ def _stop_departure_path(
     if incoming is None:
         return None, set()
 
-    def accepted(identity: str, kind: str) -> Sequence[DesiredBlock | ParsedBlock]:
-        planned = [b for b in desired if (b.identity, b.kind) == (identity, kind)]
-        if planned:
-            return planned
-        # After scan stops emitting an outbound, Calendar history can still
-        # prove the path. A stale future block kept by a hold cannot.
-        return [
-            b
-            for b in current
-            if b.generation == GEN_UNIFIED
-            and (b.identity, b.kind) == (identity, kind)
-            and b.end is not None
-            and b.end <= now
-        ]
-
+    suppressed: set[tuple[str, str]] = set()
     airport = incoming.airport_label
+
+    def matches(
+        identity: str, kind: str, fits: Callable[[DesiredBlock | ParsedBlock], bool]
+    ) -> bool:
+        key = (identity, kind)
+        planned = [b for b in desired if (b.identity, b.kind) == key]
+        if planned:
+            return any(fits(b) for b in planned)
+        existing = [
+            b for b in current if b.generation == GEN_UNIFIED and (b.identity, b.kind) == key
+        ]
+        hold = held_by_key.get(key)
+        if hold is not None:
+            active = [b for b in existing if b.end is None or b.end > now]
+            if active:
+                # A hold retains every active block at this key, not just the
+                # first one that matches the venue path.
+                if not hold.bridge_rejected and all(fits(b) for b in active):
+                    return True
+                if kind != "meeting_outbound" or hold.not_before is None:
+                    return False
+                suppressed.add(key)
+        # Completed drives can still prove the path even after scan stops
+        # emitting them or when conflicting future bridges are dropped.
+        return any(b.end is not None and b.end <= now and fits(b) for b in existing)
+
+    def reaches(
+        meeting: PostarrivalMeeting,
+        earliest: datetime,
+        origin: str | None,
+        last: PostarrivalMeeting | None,
+    ) -> bool:
+        def fits(block: DesiredBlock | ParsedBlock) -> bool:
+            start, end = block.start, block.end
+            if (
+                start is None
+                or end is None
+                or not earliest <= start <= end <= meeting.start
+                or not same_place(block.destination, meeting.location)
+            ):
+                return False
+            if same_place(block.origin, origin):
+                return True
+            return (
+                last is not None
+                and same_place(block.origin, airport)
+                and matches(
+                    last.identity,
+                    "meeting_return",
+                    lambda back: (
+                        back.start is not None
+                        and back.end is not None
+                        and earliest <= back.start <= back.end <= start
+                        and same_place(back.origin, origin)
+                        and same_place(back.destination, airport)
+                    ),
+                )
+            )
+
+        return matches(meeting.identity, "meeting_outbound", fits)
+
     last: PostarrivalMeeting | None = None
-    unreachable: set[str] = set()
     for meeting in sorted(meetings, key=lambda m: m.start):
         if (
             meeting.location is None
@@ -365,34 +435,15 @@ def _stop_departure_path(
         ):
             last = meeting  # The accepted same-venue continuation needs no drive.
             continue
-        for block in accepted(meeting.identity, "meeting_outbound"):
-            if (
-                block.start is None
-                or block.end is None
-                or not earliest <= block.start <= block.end <= meeting.start
-                or not same_place(block.destination, meeting.location)
-            ):
-                continue
-            if same_place(block.origin, origin) or (
-                last is not None
-                and same_place(block.origin, airport)
-                and any(
-                    back.start is not None
-                    and back.end is not None
-                    and earliest <= back.start <= back.end <= block.start
-                    and same_place(back.origin, origin)
-                    and same_place(back.destination, airport)
-                    for back in accepted(last.identity, "meeting_return")
-                )
-            ):
-                last = meeting
-                break
+        if reaches(meeting, earliest, origin, last):
+            last = meeting
         else:
-            if last is not None and meeting.identity in held_bridges:
-                # The planner held the inbound bridge, and no accepted drive
-                # reaches this venue. Its independently planned return can't run.
-                unreachable.add(meeting.identity)
-    return last, unreachable
+            hold = held_by_key.get((meeting.identity, "meeting_outbound"))
+            if hold is not None and hold.not_before is not None:
+                # A bridge hold has a source-proved lower bound, unlike a
+                # generic past-meeting hold. No accepted drive reaches its venue.
+                suppressed.add((meeting.identity, "meeting_return"))
+    return last, suppressed
 
 
 def _build_transfer(
@@ -558,14 +609,8 @@ def build_reconcile_plan(
     origin_sources: list[dict[str, str]] = []
     guards: list[FlightGuard] = []
     arrivals: dict[tuple[str, datetime], FlightGuard] = {}
-    suppressed_meeting_returns: set[str] = set()
-    # Only bridge outbound holds carry a source-proved departure bound. The
-    # generic holds for past meetings do not say that their inbound was rejected.
-    held_bridges = {
-        item.identity
-        for item in extra_held or ()
-        if item.kind == "meeting_outbound" and item.not_before is not None
-    }
+    suppressed_meeting_keys: set[tuple[str, str]] = set()
+    held_by_key = {item.key: item for item in extra_held or ()}
 
     for chain in chains:
         closing = chain[-1]
@@ -606,17 +651,17 @@ def build_reconcile_plan(
                 )
                 if _leg_past(departure.kind, concrete, now):
                     continue
-                meeting, unreachable = _stop_departure_path(
+                meeting, suppressed = _stop_departure_path(
                     concrete,
                     itinerary,
                     arrivals,
                     postarrival_meetings,
                     extra_desired or (),
-                    held_bridges,
+                    held_by_key,
                     current_blocks,
                     now,
                 )
-                suppressed_meeting_returns.update(unreachable)
+                suppressed_meeting_keys.update(suppressed)
                 if meeting is None:
                     continue
                 key = canonical_flight_key(flight)
@@ -675,7 +720,7 @@ def build_reconcile_plan(
                     continue
                 meeting = stop_meetings.get(canonical_flight_key(flight))
                 if meeting is not None:
-                    suppressed_meeting_returns.add(meeting.identity)
+                    suppressed_meeting_keys.add((meeting.identity, "meeting_return"))
                 block, diag, hold = _build_departure(
                     concrete,
                     itinerary=itinerary,
@@ -687,6 +732,8 @@ def build_reconcile_plan(
                     airport_info=airport_info,
                     meeting=meeting,
                 )
+                if hold and meeting is not None:
+                    hold = _can_hold_stop_departure(concrete, meeting, current_blocks, now)
             else:  # AIRPORT_ARRIVAL
                 flight = planned.from_flight
                 if flight is None:
@@ -718,13 +765,9 @@ def build_reconcile_plan(
         desired.extend(
             block
             for block in extra_desired
-            if not (block.kind == "meeting_return" and block.identity in suppressed_meeting_returns)
+            if (block.identity, block.kind) not in suppressed_meeting_keys
         )
-    held.extend(
-        item
-        for item in extra_held or []
-        if not (item.kind == "meeting_return" and item.identity in suppressed_meeting_returns)
-    )
+    held.extend(item for item in extra_held or [] if item.key not in suppressed_meeting_keys)
 
     safe_desired = []
     for block in desired:

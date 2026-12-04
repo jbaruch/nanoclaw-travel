@@ -96,6 +96,8 @@ class HeldLeg:
     # An overlap notice (#391): the plan without the overlap, for a landing
     # that proves one of its meetings unreachable.
     resolved: tuple[DesiredBlock | HeldLeg, ...] = ()
+    # A measured bridge exceeded its gap, not a transient routing failure.
+    bridge_rejected: bool = False
 
     @property
     def key(self) -> tuple[str, str]:
