@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.23 — 2026-12-04
+
+- docs(travel): Clarify Flight Data Locality scope (#405)
+
 ## 0.3.22 — 2026-12-04
 
 - fix(travel): Preserve mail fetch failures (#404)
