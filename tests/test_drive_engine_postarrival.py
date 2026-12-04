@@ -875,6 +875,8 @@ def test_december_day_trip_routes_via_the_venue_without_using_trip_city(
     )
     if continuation == "held":
         assert any(item.key == ("second", "meeting_outbound") for item in result.held)
+        assert "meeting_return" not in _created_kinds(result, "second")
+        assert not any(item.key == ("second", "meeting_return") for item in result.held)
     if after_meeting:
         # The later sweep can use the outbound blocks already written, not a
         # fresh hypothetical airport-to-venue drive for an ended meeting.
