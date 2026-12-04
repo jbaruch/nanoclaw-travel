@@ -32,7 +32,7 @@ routed blind. A trivial routed drive with a boarding block present is suppressed
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -46,7 +46,7 @@ if str(_TRAVEL_CORE) not in sys.path:
     sys.path.insert(0, str(_TRAVEL_CORE))
 
 from attendance_source import occurrence_scopes, presence_windows  # noqa: E402
-from block_codec import canonical_flight_key, leg_identity  # noqa: E402
+from block_codec import GEN_UNIFIED, canonical_flight_key, leg_identity  # noqa: E402
 from chain import LegKind, PlannedLeg, plan_chain_legs  # noqa: E402
 from chain_builder import build_pair_contexts, group_into_chains  # noqa: E402
 from conference_attendance import Attendance  # noqa: E402
@@ -76,6 +76,7 @@ from reconcile import (  # noqa: E402
     ReconcilePlan,
     plan_reconcile,
 )
+from scan import DEFAULT_TIGHT_GAP_SECONDS, same_place  # noqa: E402
 from suppression import is_trivial_leg  # noqa: E402
 
 # No real drive to or from an airport runs this long; a longer one means the
@@ -314,9 +315,11 @@ def _stop_departure_meeting(
     itinerary: Itinerary,
     arrivals: dict[tuple[str, datetime], FlightGuard],
     meetings: list[PostarrivalMeeting],
-    route: RouteFn,
+    desired: Sequence[DesiredBlock],
+    current: Sequence[ParsedBlock],
+    now: datetime,
 ) -> PostarrivalMeeting | None:
-    """The last unambiguous, reachable venue in this lodging-free stop."""
+    """Follow accepted meeting drives from the airport, not fresh route estimates."""
     assert leg.anchor is not None
     stop = _departure_stop(leg, itinerary)
     if stop is None:
@@ -324,30 +327,64 @@ def _stop_departure_meeting(
     incoming = arrivals.get((stop.airport, stop.landed))
     if incoming is None:
         return None
-    local = [
-        meeting
-        for meeting in meetings
-        if meeting.location is not None
-        and incoming.ready_at <= meeting.start < meeting.end
-        and meeting.end <= leg.anchor
-    ]
-    reachable = []
-    for meeting in local:
-        assert meeting.location is not None
-        drive = route(incoming.airport_point, meeting.location)
-        if drive is not None and timedelta(0) <= drive <= min(
-            MAX_AIRPORT_DRIVE, meeting.start - incoming.ready_at
+
+    def accepted(identity: str, kind: str) -> Sequence[DesiredBlock | ParsedBlock]:
+        planned = [b for b in desired if (b.identity, b.kind) == (identity, kind)]
+        if planned:
+            return planned
+        # After scan stops emitting an outbound, Calendar history can still
+        # prove the path. A stale future block kept by a hold cannot.
+        return [
+            b
+            for b in current
+            if b.generation == GEN_UNIFIED
+            and (b.identity, b.kind) == (identity, kind)
+            and b.end is not None
+            and b.end <= now
+        ]
+
+    airport = incoming.airport_label
+    last: PostarrivalMeeting | None = None
+    for meeting in sorted(meetings, key=lambda m: m.start):
+        if (
+            meeting.location is None
+            or meeting.overlap_group
+            or not incoming.ready_at <= meeting.start < meeting.end <= leg.anchor
         ):
-            reachable.append(meeting)
-    if not reachable:
-        return None
-    last = max(reachable, key=lambda meeting: meeting.end)
-    if last.overlap_group or any(
-        other.end > last.start and other.location != last.location
-        for other in reachable
-        if other is not last
-    ):
-        return None
+            continue
+        earliest = last.end if last else incoming.ready_at
+        if meeting.start < earliest:
+            continue
+        origin = last.location if last else airport
+        if (
+            last is not None
+            and same_place(origin, meeting.location)
+            and (meeting.start - earliest).total_seconds() <= DEFAULT_TIGHT_GAP_SECONDS
+        ):
+            last = meeting  # The accepted same-venue continuation needs no drive.
+            continue
+        for block in accepted(meeting.identity, "meeting_outbound"):
+            if (
+                block.start is None
+                or block.end is None
+                or not earliest <= block.start <= block.end <= meeting.start
+                or not same_place(block.destination, meeting.location)
+            ):
+                continue
+            if same_place(block.origin, origin) or (
+                last is not None
+                and same_place(block.origin, airport)
+                and any(
+                    back.start is not None
+                    and back.end is not None
+                    and earliest <= back.start <= back.end <= block.start
+                    and same_place(back.origin, origin)
+                    and same_place(back.destination, airport)
+                    for back in accepted(last.identity, "meeting_return")
+                )
+            ):
+                last = meeting
+                break
     return last
 
 
@@ -556,7 +593,13 @@ def build_reconcile_plan(
                 if _leg_past(departure.kind, concrete, now):
                     continue
                 meeting = _stop_departure_meeting(
-                    concrete, itinerary, arrivals, postarrival_meetings, route
+                    concrete,
+                    itinerary,
+                    arrivals,
+                    postarrival_meetings,
+                    extra_desired or (),
+                    current_blocks,
+                    now,
                 )
                 if meeting is None:
                     continue

@@ -767,23 +767,23 @@ def _created_kinds(result, identity):
 
 @pytest.mark.parametrize("split_chains", [False, True])
 @pytest.mark.parametrize("after_meeting", [False, True])
+@pytest.mark.parametrize("continuation", ["single", "bridge", "held", "same-venue", "via-airport"])
 def test_december_day_trip_routes_via_the_venue_without_using_trip_city(
-    split_chains, after_meeting
+    split_chains, after_meeting, continuation
 ):
-    landing = datetime.fromisoformat("2026-12-15T09:45:00-08:00")
+    landing = datetime.fromisoformat("2025-12-15T09:45:00-08:00")
     start = landing.replace(hour=17, minute=0)
-    end = start.replace(hour=20)
-    departure = end.replace(hour=22, minute=40)
-    now = end + timedelta(minutes=15) if after_meeting else landing - timedelta(days=1)
+    end = start.replace(hour=18 if continuation == "via-airport" else 20)
+    departure = start.replace(hour=22, minute=40)
     schedule = [
-        {"type": "Trip", "start": "2026-12-15", "end": "2026-12-16", "location": "Seattle, WA"}
+        {"type": "Trip", "start": "2025-12-15", "end": "2025-12-16", "location": "Seattle, WA"}
     ]
     flights = [
         replace(
             _flight(),
             arr_airport="SEA",
             trip_id=1,
-            scheduled_dep=datetime.fromisoformat("2026-12-15T06:30:00-06:00"),
+            scheduled_dep=datetime.fromisoformat("2025-12-15T06:30:00-06:00"),
             scheduled_arr=landing,
         ),
         replace(
@@ -812,18 +812,43 @@ def test_december_day_trip_routes_via_the_venue_without_using_trip_city(
     itinerary = itinerary_for(merged, schedule, home_address=HOME, home_airports=home_airports)
     airport = "SEA airport"
     venue = "Meeting Venue"
+    second_venue = venue if continuation == "same-venue" else "Second Meeting Venue"
+    second_start = end + timedelta(minutes=100 if continuation == "via-airport" else 10)
+    second_end = second_start + timedelta(minutes=30)
+    events = [_gcal_event("meetup", start, end, venue)]
+    if continuation != "single":
+        events.append(_gcal_event("second", second_start, second_end, second_venue))
 
     def route(origin, destination):
         assert "Seattle, WA" not in (origin, destination)
+        if (origin, destination) == (venue, second_venue):
+            return timedelta(minutes=25 if continuation == "held" else 5)
+        if origin == "Second Meeting Venue" and destination == airport:
+            return timedelta(minutes=40)
         return timedelta(minutes=25)
 
-    meetings = scan(
-        [_gcal_event("meetup", start, end, venue)],
-        now=now,
-        home_address=HOME,
-        anchor_for=lambda at: meeting_anchor(itinerary, at),
-    )
-    blocks, skipped, held = meeting_desired_blocks(meetings, route=route)
+    def plan(now, current_blocks):
+        meetings = scan(
+            events,
+            now=now,
+            home_address=HOME,
+            anchor_for=lambda at: meeting_anchor(itinerary, at),
+        )
+        blocks, skipped, held = meeting_desired_blocks(meetings, route=route)
+        result = build_reconcile_plan(
+            flights=flights,
+            airport_info=_info("BNA", "SEA", "ATL"),
+            current_blocks=current_blocks,
+            route=route,
+            now=now,
+            itinerary=itinerary,
+            extra_desired=blocks,
+            extra_held=held,
+            postarrival_meetings=postarrival_meetings_from(meetings, now=now),
+        )
+        assert not any("no addressable lodging" in note for note in (*skipped, *result.skipped))
+        return result
+
     cutoff = departure - timedelta(hours=1)
     stale = ParsedBlock(
         generation=GEN_UNIFIED,
@@ -837,32 +862,53 @@ def test_december_day_trip_routes_via_the_venue_without_using_trip_city(
         origin="Seattle, WA",
         destination=airport,
     )
-    result = build_reconcile_plan(
-        flights=flights,
-        airport_info=_info("BNA", "SEA", "ATL"),
-        current_blocks=[stale] if after_meeting else [],
-        route=route,
-        now=now,
-        itinerary=itinerary,
-        extra_desired=blocks,
-        extra_held=held,
-        postarrival_meetings=postarrival_meetings_from(meetings, now=now),
+    result = plan(landing - timedelta(days=1), [])
+    reached_second = continuation in {"bridge", "same-venue", "via-airport"}
+    meeting_drives = [b for b in _created(result) if b.kind.startswith("meeting_")]
+    expected_inbound = {(airport, venue)}
+    if continuation == "bridge":
+        expected_inbound.add((venue, second_venue))
+    elif continuation == "via-airport":
+        expected_inbound.add((airport, second_venue))
+    assert {(b.origin, b.destination) for b in meeting_drives if b.kind == "meeting_outbound"} == (
+        expected_inbound
     )
-
-    assert not any("no addressable lodging" in note for note in (*skipped, *result.skipped))
+    if continuation == "held":
+        assert any(item.key == ("second", "meeting_outbound") for item in result.held)
     if after_meeting:
+        # The later sweep can use the outbound blocks already written, not a
+        # fresh hypothetical airport-to-venue drive for an ended meeting.
+        history = [
+            ParsedBlock(
+                generation=GEN_UNIFIED,
+                event_id=f"{block.kind}-{block.identity}",
+                identity=block.identity,
+                kind=block.kind,
+                anchor=block.anchor,
+                baseline_seconds=block.baseline_seconds,
+                origin=block.origin,
+                destination=block.destination,
+                start=block.start,
+                end=block.end,
+            )
+            for block in meeting_drives
+        ]
+        last_end = second_end if continuation != "single" else end
+        result = plan(last_end + timedelta(minutes=15), [stale, *history])
         assert [update.event_id for update in result.plan.updates] == [stale.event_id]
     changed = _created(result) + [update.desired for update in result.plan.updates]
-    local = [block for block in changed if airport in (block.origin, block.destination)]
-    assert {(block.origin, block.destination) for block in local} == (
-        {(venue, airport)} if after_meeting else {(airport, venue), (venue, airport)}
-    )
-    assert len(local) == (1 if after_meeting else 2)
-    returning = next(block for block in local if block.destination == airport)
-    assert returning.kind == "airport_departure"
-    assert returning.start >= end
+    (returning,) = [
+        block
+        for block in changed
+        if block.destination == airport and block.kind == "airport_departure"
+    ]
+    assert returning.origin == (second_venue if reached_second else venue)
+    assert returning.start >= (second_end if reached_second else end)
+    assert returning.start == cutoff - timedelta(minutes=40 if returning.origin != venue else 25)
     assert returning.end == cutoff
-    assert not any(leg.kind == "meeting_return" for leg in result.held)
+    selected = "second" if reached_second else "meetup"
+    assert not any(leg.key == (selected, "meeting_return") for leg in result.held)
+    assert not any(b.identity == selected and b.kind == "meeting_return" for b in changed)
 
 
 def test_scan_declined_meeting_keeps_airport_to_lodging():
