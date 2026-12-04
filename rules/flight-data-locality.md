@@ -4,6 +4,12 @@ alwaysApply: true
 
 # Flight Data Locality
 
+## Scope
+
+This rule governs source selection for Travel's own integrations, responses,
+state, interfaces, and exports, including when those surfaces are used outside
+the plugin. It does not grant authority for other sources.
+
 ## Single Upstream
 
 - byAir is the source of truth for flight status, gate, delay, baggage carousel, and inbound aircraft chain
