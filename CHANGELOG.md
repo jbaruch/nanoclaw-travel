@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.22 — 2026-12-04
+
+- fix(travel): Preserve mail fetch failures (#404)
+
 ## 0.3.20 — 2026-11-30
 
 - Recognize landside breaks in same-airport flight chains (#401)
