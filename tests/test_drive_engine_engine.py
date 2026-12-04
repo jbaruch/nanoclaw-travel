@@ -295,7 +295,10 @@ def test_shared_alias_preserves_long_stay_ground_legs_without_lodging():
         ("Drive: OSL → Oslo, Norway", "Oslo, Norway"),
         ("Drive: BNA → home", HOME),
     ]
-    assert {block.destination for block in departures} == {"BNA airport", "OSL airport"}
+    assert {block.destination for block in departures} == {"BNA airport"}
+    assert [(leg.kind, leg.summary) for leg in result.held] == [
+        ("airport_departure", "Drive: → OSL")
+    ]
     assert all(block.kind != "airport_transfer" for block in created)
 
 
@@ -665,7 +668,9 @@ def test_byair_only_trip_drives_from_and_to_home():
     assert to_bna.origin == HOME
     assert (from_bna.destination, from_bna.summary) == (HOME, "Drive: BNA → home")
     assert from_lga.destination == "New York, NY"
-    assert result.held == ()
+    assert [(leg.kind, leg.summary) for leg in result.held] == [
+        ("airport_departure", "Drive: → LGA")
+    ]
 
 
 def test_byair_status_reaches_the_itinerary():

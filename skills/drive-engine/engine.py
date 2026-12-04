@@ -47,11 +47,19 @@ if str(_TRAVEL_CORE) not in sys.path:
 
 from attendance_source import occurrence_scopes, presence_windows  # noqa: E402
 from block_codec import canonical_flight_key, leg_identity  # noqa: E402
-from chain import LegKind, plan_chain_legs  # noqa: E402
+from chain import LegKind, PlannedLeg, plan_chain_legs  # noqa: E402
 from chain_builder import build_pair_contexts, group_into_chains  # noqa: E402
 from conference_attendance import Attendance  # noqa: E402
 from flight_identity import Flight, MergedFlight, merge_flights  # noqa: E402
-from itinerary import CANCELLED, DIVERTED, TRIP_LOCATION, Itinerary, Transport  # noqa: E402
+from itinerary import (  # noqa: E402
+    CANCELLED,
+    DIVERTED,
+    TRIP_LOCATION,
+    AirportStop,
+    Itinerary,
+    Position,
+    Transport,
+)
 from leg_anchor import (  # noqa: E402
     AirportFacts,
     BufferOverrides,
@@ -181,16 +189,20 @@ def _build_departure(
     route: RouteFn,
     boarding_present: BoardingPresentFn,
     airport_info: dict[str, AirportInfo],
+    meeting: PostarrivalMeeting | None = None,
 ) -> Built:
     anchor = leg.anchor
     assert anchor is not None and leg.dest_airport is not None
     dest = _airport_place(leg.dest_airport)
     dest_point = _airport_point(leg.dest_airport, airport_info)
-    planned = position_at(itinerary, anchor)
-    if planned.address is None:
+    planned = Position(meeting.location, "meeting") if meeting else position_at(itinerary, anchor)
+    if meeting is None and _departure_stop(leg, itinerary) is not None:
+        # With no venue to leave from, the operator is already at this airport.
+        return None, None, False
+    if planned.address is None or planned.source == TRIP_LOCATION:
         return None, f"departure {leg_identity(leg)}: no origin (position_at unresolved)", True
     approx = route(planned.address, dest_point)
-    if approx is None:
+    if approx is None or approx < timedelta(0):
         return None, f"departure {leg_identity(leg)}: origin route failed", True
     leave_by = anchor - approx
     resolved = resolve_leg_origin(
@@ -205,7 +217,7 @@ def _build_departure(
     )
     origin = resolved.address or planned.address
     drive = route(origin, dest_point)
-    if drive is None:
+    if drive is None or drive < timedelta(0):
         return None, f"departure {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
         return None, _implausible("departure", leg, drive, origin, dest), True
@@ -216,6 +228,8 @@ def _build_departure(
             False,
         )
     leave_by = anchor - drive
+    if meeting is not None and leave_by < meeting.end:
+        return None, f"departure {leg_identity(leg)}: drive cannot fit after the meeting", True
     return (
         DesiredBlock(
             identity=leg_identity(leg),
@@ -228,6 +242,7 @@ def _build_departure(
             baseline_seconds=int(drive.total_seconds()),
             anchor=anchor,
             timezone=leg.timezone,
+            earliest_start=meeting.end if meeting else None,
         ),
         None,
         False,
@@ -246,6 +261,13 @@ def _build_arrival(
     assert anchor is not None and leg.origin_airport is not None
     origin = _airport_place(leg.origin_airport)
     origin_point = _airport_point(leg.origin_airport, airport_info)
+    stop = itinerary.airport_stop_at(anchor)
+    if stop is not None and (stop.airport, stop.landed) == (
+        leg.origin_airport,
+        leg.flight.effective_arr,
+    ):
+        # The meeting source plans the drive out of this airport, if needed.
+        return None, None, False
     planned = position_at(itinerary, anchor)
     destination = planned.address
     destination_label = _dest_label(planned)
@@ -274,6 +296,59 @@ def _build_arrival(
         None,
         False,
     )
+
+
+def _departure_stop(leg: ConcreteLeg, itinerary: Itinerary) -> AirportStop | None:
+    assert leg.anchor is not None
+    stop = itinerary.airport_stop_at(leg.anchor)
+    if stop is not None and (stop.airport, stop.departs) == (
+        leg.dest_airport,
+        leg.flight.effective_dep,
+    ):
+        return stop
+    return None
+
+
+def _stop_departure_meeting(
+    leg: ConcreteLeg,
+    itinerary: Itinerary,
+    arrivals: dict[tuple[str, datetime], FlightGuard],
+    meetings: list[PostarrivalMeeting],
+    route: RouteFn,
+) -> PostarrivalMeeting | None:
+    """The last unambiguous, reachable venue in this lodging-free stop."""
+    assert leg.anchor is not None
+    stop = _departure_stop(leg, itinerary)
+    if stop is None:
+        return None
+    incoming = arrivals.get((stop.airport, stop.landed))
+    if incoming is None:
+        return None
+    local = [
+        meeting
+        for meeting in meetings
+        if meeting.location is not None
+        and incoming.ready_at <= meeting.start < meeting.end
+        and meeting.end <= leg.anchor
+    ]
+    reachable = []
+    for meeting in local:
+        assert meeting.location is not None
+        drive = route(incoming.airport_point, meeting.location)
+        if drive is not None and timedelta(0) <= drive <= min(
+            MAX_AIRPORT_DRIVE, meeting.start - incoming.ready_at
+        ):
+            reachable.append(meeting)
+    if not reachable:
+        return None
+    last = max(reachable, key=lambda meeting: meeting.end)
+    if last.overlap_group or any(
+        other.end > last.start and other.location != last.location
+        for other in reachable
+        if other is not last
+    ):
+        return None
+    return last
 
 
 def _build_transfer(
@@ -438,30 +513,59 @@ def build_reconcile_plan(
     held: list[HeldLeg] = []
     origin_sources: list[dict[str, str]] = []
     guards: list[FlightGuard] = []
+    arrivals: dict[tuple[str, datetime], FlightGuard] = {}
+    airport_returns: set[str] = set()
 
     for chain in chains:
         closing = chain[-1]
-        for merged in chain:
-            if merged.status == DIVERTED or merged.effective_arr is None:
+        for flight in chain:
+            if flight.status == DIVERTED or flight.effective_arr is None:
                 continue
-            facts = _facts_for(merged, airport_info)
+            facts = _facts_for(flight, airport_info)
             guard_start, ready_at = flight_protected_bounds(
-                merged, facts=facts, overrides=overrides
+                flight, facts=facts, overrides=overrides
             )
-            guards.append(
-                FlightGuard(
-                    identity=canonical_flight_key(merged),
-                    guard_start=guard_start,
-                    ready_at=ready_at,
-                    airport_code=merged.arr_airport,
-                    airport_point=_airport_point(merged.arr_airport, airport_info),
-                    airport_label=_airport_place(merged.arr_airport),
-                    timezone=facts.arr_timezone,
-                    chain_closing=merged is closing,
-                )
+            guard = FlightGuard(
+                identity=canonical_flight_key(flight),
+                guard_start=guard_start,
+                ready_at=ready_at,
+                airport_code=flight.arr_airport,
+                airport_point=_airport_point(flight.arr_airport, airport_info),
+                airport_label=_airport_place(flight.arr_airport),
+                timezone=facts.arr_timezone,
+                chain_closing=flight is closing,
             )
+            guards.append(guard)
+            arrivals[flight.arr_airport, flight.effective_arr] = guard
+
+    for chain in chains:
         contexts = build_pair_contexts(chain, schedule=schedule, left_terminal=left_terminal)
         planned_legs = plan_chain_legs(chain, contexts)
+        departures = {
+            canonical_flight_key(leg.to_flight)
+            for leg in planned_legs
+            if leg.kind is LegKind.AIRPORT_DEPARTURE and leg.to_flight is not None
+        }
+        stop_meetings: dict[str, PostarrivalMeeting] = {}
+        if postarrival_meetings:
+            for flight in chain:
+                departure = PlannedLeg(LegKind.AIRPORT_DEPARTURE, to_flight=flight)
+                concrete = resolve_leg_anchor(
+                    departure, facts=_facts_for(flight, airport_info), overrides=overrides
+                )
+                if _leg_past(departure.kind, concrete, now):
+                    continue
+                meeting = _stop_departure_meeting(
+                    concrete, itinerary, arrivals, postarrival_meetings, route
+                )
+                if meeting is None:
+                    continue
+                key = canonical_flight_key(flight)
+                stop_meetings[key] = meeting
+                # Venue evidence requires a drive even if both flights share
+                # one chain and would otherwise be treated as airside.
+                if key not in departures:
+                    planned_legs.append(departure)
         for planned in planned_legs:
             if (
                 planned.kind is not LegKind.AIRPORT_DEPARTURE
@@ -510,6 +614,9 @@ def build_reconcile_plan(
                     skipped.append(diag)
                     held.append(_held_leg(concrete, diag))
                     continue
+                meeting = stop_meetings.get(canonical_flight_key(flight))
+                if meeting is not None:
+                    airport_returns.add(meeting.identity)
                 block, diag, hold = _build_departure(
                     concrete,
                     itinerary=itinerary,
@@ -519,6 +626,7 @@ def build_reconcile_plan(
                     route=route,
                     boarding_present=boarding_present,
                     airport_info=airport_info,
+                    meeting=meeting,
                 )
             else:  # AIRPORT_ARRIVAL
                 flight = planned.from_flight
@@ -548,8 +656,16 @@ def build_reconcile_plan(
                     held.append(_held_leg(concrete, diag))
 
     if extra_desired:
-        desired.extend(extra_desired)
-    held.extend(extra_held or [])
+        desired.extend(
+            block
+            for block in extra_desired
+            if not (block.kind == "meeting_return" and block.identity in airport_returns)
+        )
+    held.extend(
+        item
+        for item in extra_held or []
+        if not (item.kind == "meeting_return" and item.identity in airport_returns)
+    )
 
     safe_desired = []
     for block in desired:
