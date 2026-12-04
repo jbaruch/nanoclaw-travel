@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch + sanitize TripIt confirmation emails natively, for the freshness probe.
+"""Fetch sanitized TripIt booking confirmations for the freshness probe.
 
 Native Gmail REST via the OneCLI gateway (nanoclaw#638), replacing the
 `COMPOSIO_SEARCH_TOOLS` -> `GMAIL_FETCH_EMAILS` path SKILL.md Step 3 used to
@@ -49,8 +49,8 @@ pulling them keeps that much untrusted text out of the container entirely.
 A bounded fetch can only be honest if it admits its bound
 ---------------------------------------------------------
 The query is sender-scoped (`from:tripit.com after:<schedule mtime>`), never
-subject-scoped: the confirmation prefix is `filter-tripit-bookings.py`'s
-authority, and pushing it into the Gmail query would hand the match to Gmail's
+subject-scoped: the exact confirmation prefix is matched locally. Pushing it
+into the Gmail query would hand the match to Gmail's
 fuzzy `subject:` tokenizer, where a miss becomes a false silence nothing
 downstream can see.
 
@@ -78,24 +78,17 @@ verbatim — this script does not build or widen it.
 
 Output
 ------
-A single-line JSON ARRAY on stdout — the shape `filter-tripit-bookings.py`
-consumes on stdin, unchanged by this migration:
+A JSON object `{"matches": [...], "count": N}` on stdout. Each match has
+`id`, `from`, `subject`, and `date`. Bodies and snippets are not projected.
 
-    [{"id", "from", "subject", "date"}, ...]
-
-`subject` is the field the filter matches; `id` / `from` / `date` are carried
-so the alert can show metadata. Bodies and snippets are deliberately NOT
-projected: nothing downstream reads them, and every field omitted is untrusted
-text that never reaches the agent.
-
-The array says what was FOUND; the exit code says whether that is the whole
-story. Both matter — see below.
+The matches say what was FOUND; the exit code says whether that is the whole
+story.
 
 Exit codes
 ----------
-  0 — the whole window was examined; the array is complete. Only on this path
+  0 — the whole window was examined; the matches are complete. Only on this path
       may a zero match count be read as "no booking confirmation arrived".
-  3 — EXIT_TRUNCATED. The array on stdout is REAL but PARTIAL: the list came
+  3 — EXIT_TRUNCATED. The matches on stdout are REAL but PARTIAL: the list came
       back at its cap, so older mail in the window was never examined. stdout
       is still emitted (the rows found are genuine, and a match found in them
       is still a match) — what changes is that a zero count proves nothing.
@@ -107,8 +100,8 @@ Exit codes
       No stdout.
   1 — a Gmail call failed. Deliberately fatal rather than partial: this probe's
       whole job is to decide whether a booking was missed, and it reports "no
-      match" by returning an empty array. A list or get we could not complete
-      means the array is not a sound basis for that conclusion. The surviving
+      match" by returning a zero count. A list or get we could not complete
+      means the output is not a sound basis for that conclusion. The surviving
       messages are discarded and the next nightly fire retries. No stdout.
 
 Every non-zero path writes an actionable diagnostic to stderr.
@@ -155,18 +148,19 @@ MAX_RESULTS = 100
 # with no reader.
 _MESSAGE_FORMAT = "metadata"
 
+# The forwarded-confirmation prefix excludes TripIt Pro alerts, shared trips,
+# and other TripIt mail.
+PREFIX = "Baruch, check out your TripIt itinerary for Fwd:"
+
 EXIT_OK = 0
 EXIT_CALL_FAILED = 1
 EXIT_CONFIG = 2
 # Distinct from EXIT_CALL_FAILED because stdout IS valid on this path — the
-# array is real, it is just not the whole window. Step 3 branches on it to
+# matches are real, it is just not the whole window. Step 3 branches on it to
 # report rather than fall through to its silent-on-zero rule.
 EXIT_TRUNCATED = 3
 
-# Stable, greppable marker on the stderr line for a truncated window. Belt and
-# braces with EXIT_TRUNCATED: a pipeline missing `set -o pipefail` swallows the
-# fetch's exit code (the filter's 0 wins), and this probe must not go quiet just
-# because a shell option was dropped. Either signal is enough for Step 3.
+# Stable, greppable marker for the truncation diagnostic.
 TRUNCATION_MARKER = "WINDOW_TRUNCATED"
 
 # Transport failures that mean "this call did not complete". HTTPError
@@ -322,15 +316,18 @@ def main(argv: list[str]) -> int:
         sys.stderr.write(f"fetch-tripit-emails: {exc} — no list emitted.\n")
         return EXIT_CALL_FAILED
 
-    # stdout FIRST, and on every path below: the rows are real either way, so
-    # the filter gets its input whether or not the window was complete.
-    print(json.dumps(result.rows))
+    matches = [
+        row
+        for row in result.rows
+        if isinstance(row["subject"], str) and row["subject"].startswith(PREFIX)
+    ]
+    print(json.dumps({"matches": matches, "count": len(matches)}, indent=2))
     if result.truncated:
         sys.stderr.write(
             f"fetch-tripit-emails: {TRUNCATION_MARKER} — the query returned its full "
             f"{MAX_RESULTS}-message cap, so older mail in this window was NOT examined and a "
             f"booking confirmation may be sitting behind the cap. The {len(result.rows)} "
-            f"message(s) emitted are real but are not the whole window: do NOT read a zero "
+            f"message(s) examined are not the whole window: do NOT read a zero "
             f"match count as 'no booking found'. Report the blind spot to the operator. The "
             f"window widens the longer travel-schedule.json stays stale, so this will keep "
             f"firing until the schedule refreshes.\n"

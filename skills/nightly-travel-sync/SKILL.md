@@ -78,7 +78,7 @@ Parse the JSON output and branch on `status` (the staleness threshold lives in `
 - `"stale"` — pass the returned `gmail_query` verbatim to the command below.
 
 ```bash
-python3 /home/node/.claude/skills/tessl__nightly-travel-sync/scripts/filter-tripit-bookings.py --fetch '<gmail_query>'
+python3 /home/node/.claude/skills/tessl__nightly-travel-sync/scripts/fetch-tripit-emails.py '<gmail_query>'
 ```
 
 Do NOT fetch the mail yourself. Read only the command's output.
@@ -87,7 +87,7 @@ Branch on the command's exit code:
 
 - **0** — the whole window was examined, so `count` is trustworthy. `0` → silent; `≥ 1` → report via `mcp__nanoclaw__send_message` with the matching subjects, the count, and the travel-schedule mtime.
 - **3** — the fetch hit its message cap (its stderr carries `WINDOW_TRUNCATED`), so older mail in the window was never examined. **A `count` of 0 here does NOT mean "no booking found"** — report regardless of count via `mcp__nanoclaw__send_message`: say the confirmation check could only see the newest N emails since the schedule mtime, that a booking confirmation may be sitting behind the cap, and include any matches it did find. Note it will keep firing until the schedule refreshes, because the window widens with staleness.
-- **1 or 2** — stdout is empty; a diagnostic is on stderr. Surface that stderr in a one-line note via `mcp__nanoclaw__send_message`. Exit 2 is operator-actionable config: the OneCLI gateway is not authenticating the Gmail call, this agent's tier is gated from Google by design, or the co-loaded `tessl__heartbeat` mount is missing. Exit 1 is a failed Gmail call or filter error; the next nightly fire retries.
+- **1 or 2** — stdout is empty; a diagnostic is on stderr. Surface that stderr in a one-line note via `mcp__nanoclaw__send_message`. Exit 2 is operator-actionable config: the OneCLI gateway is not authenticating the Gmail call, this agent's tier is gated from Google by design, or the co-loaded `tessl__heartbeat` mount is missing. Exit 1 is a failed Gmail call or unreadable message resource; the next nightly fire retries.
 
 Never read a non-zero exit as "no bookings found" — silence is correct only on exit 0. Proceed to Step 4 in every case.
 
