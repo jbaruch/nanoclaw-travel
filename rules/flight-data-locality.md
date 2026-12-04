@@ -6,9 +6,9 @@ alwaysApply: true
 
 ## Scope
 
-This rule governs source selection for Travel's own integrations, responses,
-state, interfaces, and exports, including when those surfaces are used outside
-the plugin. It does not grant authority for other sources.
+This rule governs the operational flight fields and travel history named
+below on Travel-owned surfaces, including their interfaces and exports.
+Seat and fare inventory are outside the flight-status rule.
 
 ## Single Upstream
 
