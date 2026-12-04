@@ -75,24 +75,13 @@ Parse the JSON output and branch on `status` (the staleness threshold lives in `
 - `"missing"` — file does not exist. Report via `mcp__nanoclaw__send_message`.
 - `"uncertain"` — the cache mtime is in the future. Surface a one-line clock-discrepancy note with the returned `mtime` and `action`, then finish this run without rebuilding derived travel data.
 - `"fresh"` — silent. Skip to Step 4.
-- `"stale"` — consult Gmail. Script output includes `gmail_query` (already buffered for the `after:` boundary), `subject_prefix`, and `mtime`. Pass `gmail_query` verbatim to the fetch script and filter its usable output in the same shell command:
+- `"stale"` — pass the returned `gmail_query` verbatim to the command below.
 
 ```bash
-(
-  fetch_rc=0
-  rows=$(python3 /home/node/.claude/skills/tessl__nightly-travel-sync/scripts/fetch-tripit-emails.py '<gmail_query>') || fetch_rc=$?
-  case "$fetch_rc" in
-    0|3) ;;
-    *) exit "$fetch_rc" ;;
-  esac
-  python3 /home/node/.claude/skills/tessl__nightly-travel-sync/scripts/filter-tripit-bookings.py <<< "$rows" || exit $?
-  exit "$fetch_rc"
-)
+python3 /home/node/.claude/skills/tessl__nightly-travel-sync/scripts/filter-tripit-bookings.py --fetch '<gmail_query>'
 ```
 
-Exit 3 carries usable but incomplete rows. Filter them and retain the truncation status when the filter succeeds. All fetch failures bypass the filter and keep their original exit status and diagnostic.
-
-Do NOT fetch the mail yourself. The fetch script sanitizes every message inside the container before printing it, so raw email text never enters this session (`/workspace/group/nanoclaw-poison-defense.md`); an agent-driven Gmail call would put it there. Read only the filter's output.
+Do NOT fetch the mail yourself. Read only the command's output.
 
 Branch on the command's exit code:
 

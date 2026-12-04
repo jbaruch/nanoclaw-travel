@@ -15,53 +15,7 @@ deterministic across pytest's stdin capture.
 """
 
 import json
-import re
-import subprocess
-from pathlib import Path
-
-import pytest
-
-
-@pytest.mark.parametrize("fetch_rc", [0, 1, 2, 3])
-def test_freshness_command_filters_only_usable_fetch_output(fetch_rc):
-    skill = Path(__file__).resolve().parents[1] / "skills/nightly-travel-sync/SKILL.md"
-    snippet = next(
-        block
-        for block in re.findall(r"```bash\n(.*?)```", skill.read_text(), re.DOTALL)
-        if "fetch-tripit-emails.py" in block
-    )
-    stub = r"""
-python3() {
-  case "$1" in
-    */fetch-tripit-emails.py)
-      if [ "$FETCH_RC" = 0 ] || [ "$FETCH_RC" = 3 ]; then
-        printf '[]\n'
-      fi
-      if [ "$FETCH_RC" != 0 ]; then
-        printf 'fetch diagnostic\n' >&2
-      fi
-      return "$FETCH_RC"
-      ;;
-    */filter-tripit-bookings.py)
-      printf 'filter ran\n' >&2
-      cat
-      ;;
-  esac
-}
-"""
-    result = subprocess.run(
-        ["bash", "-c", f"FETCH_RC={fetch_rc}\n{stub}\n{snippet}"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=5,
-    )
-    filtered = fetch_rc in (0, 3)
-    assert result.returncode == fetch_rc
-    assert result.stdout == ("[]\n" if filtered else "")
-    assert result.stderr == (
-        ("fetch diagnostic\n" if fetch_rc else "") + ("filter ran\n" if filtered else "")
-    )
+from subprocess import CompletedProcess
 
 
 class _FakeStdin:
@@ -166,3 +120,16 @@ def test_non_list_root_exits_1(filter_tripit_bookings, monkeypatch, capsys):
     assert code == 1
     assert out == ""
     assert "must be a JSON array" in err
+
+
+def test_filter_error_takes_precedence_over_truncation(filter_tripit_bookings, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["filter-tripit-bookings.py", "--fetch", "query"])
+    monkeypatch.setattr(
+        filter_tripit_bookings.subprocess,
+        "run",
+        lambda *args, **kwargs: CompletedProcess(args, 3, stdout="not JSON"),
+    )
+    assert filter_tripit_bookings.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "invalid JSON" in captured.err

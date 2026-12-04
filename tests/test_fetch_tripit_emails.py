@@ -662,3 +662,61 @@ def test_no_confirmation_in_window_yields_a_silent_zero(heartbeat_scripts, gmail
         [sys.executable, str(FILTER)], input=out, capture_output=True, text=True, check=True
     )
     assert json.loads(result.stdout)["count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "full", "match", "exit_code", "diagnostic"),
+    [
+        (200, False, False, 0, ""),
+        (200, False, True, 0, ""),
+        (200, True, False, 3, "WINDOW_TRUNCATED"),
+        (200, True, True, 3, "WINDOW_TRUNCATED"),
+        (401, False, False, 2, "unauthenticated"),
+        (500, False, False, 1, "no list emitted"),
+    ],
+)
+def test_freshness_filter_command(heartbeat_scripts, status, full, match, exit_code, diagnostic):
+    messages = [
+        _native_message(f"m{i}", f"{TRIPIT_PREFIX} DL123" if match and i == 0 else "Pro alert")
+        for i in range(fetch_module.MAX_RESULTS if full else 1)
+    ]
+
+    with (heartbeat_scripts / "google-rest.py").open("a") as helper:
+        helper.write(f"""
+_MESSAGES = {messages!r}
+
+
+def surface_url(surface, path):
+    return path
+
+
+def google_request(method, url, *, params):
+    if url == "users/me/messages":
+        assert params["q"] == {SYNTH_QUERY!r}
+        if {status} == 401:
+            raise GatewayNotInjecting("fixture gateway failure")
+        if {status} == 500:
+            raise OSError("fixture provider failure")
+        return {{"messages": [{{"id": row["id"]}} for row in _MESSAGES[:params["maxResults"]]]}}
+    return next(row for row in _MESSAGES if url.endswith("/" + row["id"]))
+""")
+
+    result = subprocess.run(
+        [sys.executable, str(FILTER), "--fetch", SYNTH_QUERY],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+
+    assert result.returncode == exit_code
+    if diagnostic:
+        assert diagnostic in result.stderr
+    else:
+        assert result.stderr == ""
+    if status == 200:
+        payload = json.loads(result.stdout)
+        assert payload["count"] == int(match)
+        assert [row["id"] for row in payload["matches"]] == (["m0"] if match else [])
+    else:
+        assert result.stdout == ""
