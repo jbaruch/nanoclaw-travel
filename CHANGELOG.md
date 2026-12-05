@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.30 — 2026-12-05
+
+- fix(drive-engine): skip redundant attendance membership routes (#414)
+- fix(drive-engine): reuse routed airport distance for EV planning (#415)
+
 ## 0.3.29 — 2026-12-05
 
 - Count Drive Engine Distance Matrix attempts in sweep diagnostics (#412)
