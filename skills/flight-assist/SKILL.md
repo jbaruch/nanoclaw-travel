@@ -41,7 +41,7 @@ Finish here.
 
 ## Step 2 — Set home base
 
-When the user provides their home address (e.g., "set my home base to 1 Infinite Loop, Cupertino, CA"), persist it to the plugin-wide config with `set-home-base.py`. For `time_to_leave`, the precheck uses a valid live-location snapshot no more than 30 minutes old first, then the trip-aware address (configured home off-trip, current lodging or resolved trip location while away). If neither resolves, it skips routing. The configured home is not an override.
+When the user provides their home address (e.g., "set my home base to 1 Infinite Loop, Cupertino, CA"), persist it to the plugin-wide config with `set-home-base.py`. The precheck resolves the routing origin through `state.py:resolve_live_origin` and `trip_origin.py:resolve_effective_home`. The configured home is not an override.
 
 ```bash
 python3 /home/node/.claude/skills/tessl__flight-assist/scripts/set-home-base.py "<address from user>"
@@ -53,9 +53,9 @@ Emit one confirmation line to the user: `Home base set: <address>`. Finish here.
 
 ## Step 3 — Explain a missing notice
 
-The precheck renders and sends notices through the host itself (#370). Start with the scheduled run covering the reported time. In NanoClaw's existing run log, read `task_run_logs` in `/workspace/store/messages.db` read-only for the exact task `cadence-registry::<group_folder>::tessl__flight-assist` (`NANOCLAW_GROUP_FOLDER`). On `precheck_skipped` rows, `result` wraps the precheck's `data` as `<internal>precheck-skipped: {…}</internal>`. If the log is unavailable, ask the operator for the relevant run result. Missing or failed reads are not evidence that nothing fired.
+The precheck renders and sends notices through the host itself (#370). Ask the operator for the scheduled run result covering the reported time. An unavailable result is not evidence that nothing fired.
 
-Match the reason and integer `data.events[].flight_id` using the [event payload reference](references/event-payloads.md). A `null` ID is source-level and has no flight state to read. If no matching event supplies an ID, read `/workspace/state/flight-assist/active-flights.json` for `flight_ids` and match the flight code and departure date against those candidates' state. Never pass an airline flight number as the byAir ID. If the match is ambiguous, ask for the flight and departure date.
+Match the reason and integer `data.events[].flight_id` using the [event payload reference](references/event-payloads.md). A `null` ID is source-level and has no flight state to read. If the result does not identify the flight, ask for the integer byAir ID. Never use an airline flight number as that ID.
 
 To see a candidate's current state, substitute the integer ID:
 
@@ -65,7 +65,7 @@ python3 /home/node/.claude/skills/tessl__flight-assist/scripts/get-flight-state.
 
 Parse stdout even on exit 0. A JSON `error` means no state exists for that ID. Exit 2 reports usage or an invalid ID on stderr, so correct the argument. Other failures are state-read failures to report, not proof that the flight is missing.
 
-For delivery, match `notification_id` against `send_failed` and, when needed, against the `id` in `/workspace/state/flight-assist/notifications.json` (see the [delivery store schema](state-schema.md#notification-delivery-store)). The run's `sent` is a message count, not proof for a particular notice. Check later runs or the receipt before calling a failed send still pending. A pending notice is offered again after five minutes until it expires. Report what the evidence supports and say when delivery cannot be determined. Never send a flight notice yourself.
+For delivery, match `notification_id` against `send_failed` in the operator-supplied result. The run's `sent` is a message count, not proof for a particular notice. Check later supplied run results before calling a failed send still pending. A pending notice is offered again after five minutes until it expires. Report what the evidence supports and say when delivery cannot be determined. Never send a flight notice yourself.
 
 Check the logged `reconcile` status first. Run the following only if the operator asks to apply reconciliation again. It can write Calendar and flight state and has no dry-run flag:
 
@@ -75,4 +75,4 @@ python3 /home/node/.claude/skills/tessl__flight-assist/scripts/reconcile.py
 
 Parse stdout and check the exit status. Exit 0 with `no_calendar` or `no_flights` means no Calendar operations were applied. With `ok`, report any entries in `failed` even though the process exited 0. Exit 1 with `status: error` identifies `gateway` (OneCLI did not authenticate), `tier` (Google access is restricted), or `state` (unreadable on-disk state). If no summary is available, report the failure from stderr.
 
-For a semantic dry run, read only the existing run result and, as needed, `active-flights.json`, `flight-<flight_id>.json`, or `notifications.json` under `/workspace/state/flight-assist/`. Report the recorded delivery and reconcile evidence without predicting new Calendar operations. Do not invoke the precheck, the state helper (which can migrate old state), or reconcile, and do not send or write anything. Finish here.
+For a semantic dry run, use only the supplied run result. Report its recorded delivery and reconcile evidence without predicting new Calendar operations. Do not invoke any helper or send or write anything. Finish here.
