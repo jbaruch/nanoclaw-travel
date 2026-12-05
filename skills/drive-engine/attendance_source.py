@@ -14,6 +14,7 @@ from conference_attendance import Attendance
 from itinerary import ATTENDANCE, AttendancePresence, AttendanceScope, Itinerary
 from meeting_source import DEFAULT_MAX_REASONABLE_DRIVE, MIN_MEETING_DRIVE
 from reconcile import DesiredBlock, HeldLeg, RouteAdmission
+from scan import same_place
 
 RouteFn = Callable[[str, str], timedelta | None]
 
@@ -109,6 +110,8 @@ def attendance_desired_blocks(
                         if returning
                         else (base.address, row.venue_location)
                     )
+                    if same_place(origin, destination):
+                        continue
 
                     def conflict(
                         span: timedelta, *, at=anchor, back=returning, address=base.address

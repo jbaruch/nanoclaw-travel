@@ -1579,6 +1579,22 @@ def _trip_presence(
     declined rather than broken by iteration order, which would make the chosen
     lodging and the first/last flags depend on trip ordering (#245 review).
     """
+    if not driving:
+        return {}
+    attendance_overrides = {
+        id(meeting)
+        for meeting in meetings
+        if itinerary is not None
+        and any(
+            at is not None and itinerary.position_at(at).source == "attendance"
+            for at in (meeting.start, meeting.end)
+        )
+    }
+    # These meetings can still affect first/last flags for other meetings.
+    # Skip reachability only when attendance overrides the entire result.
+    if len(attendance_overrides) == len(meetings):
+        return {}
+
     claims: dict[str, list[tuple[timedelta, object]]] = {}
     for trip in driving:
         for meeting_id, drive in meetings_on_trip(trip, meetings, route=route).items():
@@ -1599,10 +1615,7 @@ def _trip_presence(
             key=lambda meeting: meeting.start,
         )
         for index, meeting in enumerate(on_trip):
-            if itinerary is not None and any(
-                at is not None and itinerary.position_at(at).source == "attendance"
-                for at in (meeting.start, meeting.end)
-            ):
+            if id(meeting) in attendance_overrides:
                 continue
             presence[meeting.meeting_id] = TripPresence(
                 lodging=trip.address,
