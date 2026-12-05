@@ -111,6 +111,7 @@ def test_constructor_rejects_empty_key():
 def test_travel_time_rejects_empty_origin(client):
     with pytest.raises(ValueError, match="origin and destination"):
         client.travel_time(origin="", destination="SFO")
+    assert client.distance_matrix_attempts == 0
 
 
 def test_travel_time_rejects_empty_destination(client):
@@ -425,9 +426,11 @@ def test_fallback_to_tomtom_when_google_transport_fails():
         geocode=_tomtom_geocode_response(),
         route=_tomtom_route_response(),
     )
-    with patch("urllib.request.urlopen", side_effect=fake):
+    with patch("urllib.request.urlopen", side_effect=fake) as urlopen:
         result = maps.travel_time(origin="home", destination="BNA airport")
     assert result.source == "tomtom"
+    assert urlopen.call_count == 4
+    assert maps.distance_matrix_attempts == 1
 
 
 @pytest.fixture(params=["open", "read"])
