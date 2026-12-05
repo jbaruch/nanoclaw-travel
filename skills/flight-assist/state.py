@@ -66,7 +66,7 @@ import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-STATE_SCHEMA_VERSION = 8
+STATE_SCHEMA_VERSION = 9
 CONFIG_SCHEMA_VERSION = 9
 
 _DEFAULT_STATE_DIR = "/workspace/state/flight-assist"
@@ -302,10 +302,10 @@ def _migrate(
         # v8 adds optional EV planner preferences to config. Absence retains
         # legacy routing; no vehicle authority or default mapping is inferred.
         version = 8
-    if version == 8 and schema_version == CONFIG_SCHEMA_VERSION:
-        # Only config gains the optional venue-radius setting. Flight records
-        # retain version 8; no flight snapshots or alert markers are invalidated.
-        version = CONFIG_SCHEMA_VERSION
+    if version == 8:
+        # Config gains an optional venue radius. Flight records gain optional
+        # traffic recheck metadata. Neither needs backfill.
+        version = 9
     if version != schema_version:
         # Unknown older version: refuse to silently pass through. The
         # branches above are the authoritative list of known upgrade
@@ -765,6 +765,7 @@ _OPTIONAL_FLIGHT_STATE_FIELDS: dict[str, tuple[type, ...]] = {
     "last_snapshot": (dict, type(None)),
     "last_wake_at": (str, type(None)),
     "last_wake_reason": (str, type(None)),
+    "traffic_recheck": (dict,),
     # calendar_events: object keyed by event kind ("boarding", "flight")
     # → tracking entry for a flight-assist-owned/adopted Google Calendar
     # event. Validated structurally here (dict) only; the per-entry
@@ -853,7 +854,7 @@ def write_flight_state(state: dict) -> None:
     present (readers must tolerate them missing):
 
         last_snapshot (object or null), last_wake_at (str or null),
-        last_wake_reason (str or null), calendar_events (object)
+        last_wake_reason (str or null), calendar_events (object), traffic_recheck (object)
 
     `calendar_events` is validated structurally (object) only; its
     per-entry shape is owned by the calendar-reconcile planner, the

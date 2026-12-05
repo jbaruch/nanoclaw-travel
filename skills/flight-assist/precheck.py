@@ -45,6 +45,7 @@ import traceback
 import urllib.error
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 
 _BUNDLE_DIR = Path(__file__).resolve().parent
@@ -73,6 +74,7 @@ from notices import compose  # noqa: E402
 from notification_delivery import PHASE_BY_REASON, DeliveryStore, notification_store  # noqa: E402
 from operator_tz import READER_TIMEOUT_SECONDS, OperatorTz, read_operator_tz  # noqa: E402
 from phase_markers import (  # noqa: E402
+    TIME_TO_LEAVE_BUFFER_MINUTES,
     at_departure_airport,
     boarding_window_open,
     check_arrival_logistics,
@@ -128,6 +130,11 @@ _POLL_HORIZON_HOURS = 24
 # Window for querying maps_client for travel time. Past this window
 # the time-to-leave marker has either fired or doesn't matter.
 _TIME_TO_LEAVE_QUERY_WINDOW_HOURS = 6
+# Space far-early checks out, but return to normal flight polling well before
+# the last projected leave-by. This is admission metadata, never a drive estimate
+# to use for a notice.
+_EARLY_MAPS_RECHECK = timedelta(minutes=30)
+_LEAVE_BY_REFRESH_LEAD = timedelta(minutes=30)
 
 # Per-call timeout for the byAir HTTP client inside `_run_cycle`. The outer
 # `execFile` budget in agent-runner is 30s; a single slow byAir response at
@@ -1239,9 +1246,10 @@ def _process_flight(
         boarding_lead_minutes=boarding_lead_minutes,
         snapshot=new_snapshot,
     )
-    readout_unreachable = window_open is None or is_boarding_or_gone(
+    boarding_or_gone = is_boarding_or_gone(
         new_snapshot, boarding_window_open=boarding_open, at=now_utc
     )
+    readout_unreachable = window_open is None or boarding_or_gone
     # The prior snapshot is judged against the window as it stood at its own
     # poll: its own effective departure and its own lead (Copilot on #306).
     prev_boarding_open = (
@@ -1308,19 +1316,25 @@ def _process_flight(
     if fired and event is not None:
         events.append(event)
 
-    travel_time_seconds = _maybe_query_travel_time(
-        maps=maps,
-        resolve_origin=lambda: time_to_leave_origin({flight_id: new_snapshot}),
-        raw_flight=raw_flight,
-        scheduled_dep_time=scheduled_dep_time,
-        now_utc=now_utc,
-        time_to_leave_already_fired=phase_markers.get("time_to_leave_fired", False),
-    )
     at_airport = at_departure_airport(
         origin_lat=None if gps is None else gps[0],
         origin_lon=None if gps is None else gps[1],
         dep_lat=dep_lat,
         dep_lon=dep_lon,
+    )
+    travel_time_seconds, traffic_recheck = _maybe_query_travel_time(
+        maps=maps,
+        resolve_origin=lambda: time_to_leave_origin({flight_id: new_snapshot}),
+        raw_flight=raw_flight,
+        scheduled_dep_time=scheduled_dep_time,
+        now_utc=now_utc,
+        eligible=(
+            not phase_markers.get("time_to_leave_fired", False)
+            and at_airport is not True
+            and not boarding_or_gone
+        ),
+        early_recheck_allowed=positively_pre_departure(new_snapshot),
+        prior_recheck=prior_state.get("traffic_recheck") if prior_state else None,
     )
     prev_polled_at, prior_interval_minutes = _prior_poll_cadence(
         prior_state,
@@ -1361,6 +1375,8 @@ def _process_flight(
         phase_markers=phase_markers,
         now_utc=now_utc,
     )
+    if traffic_recheck is not None:
+        new_state["traffic_recheck"] = traffic_recheck
     for event in events:
         _offer_notice(delivery, flight_id, event, new_state, now_utc, prior=prior_state or {})
     write_flight_state(new_state)
@@ -1515,37 +1531,51 @@ def _maybe_query_travel_time(
     raw_flight: dict,
     scheduled_dep_time: str | None,
     now_utc: datetime,
-    time_to_leave_already_fired: bool,
-) -> int | None:
-    """Query maps_client for travel time, only when time-to-leave is close.
+    eligible: bool,
+    early_recheck_allowed: bool,
+    prior_recheck: dict | None,
+) -> tuple[int | None, dict | None]:
+    """Return a fresh estimate, if queried, and optional next-check metadata.
 
-    Returns None when:
-    - MapsClient is None (key unset)
-    - `origin` is None (origin-resolution yielded nothing — neither
-      a fresh `current-location.json` snapshot nor a configured
-      `home_address` was available at cycle-start)
-    - Scheduled departure is more than _TIME_TO_LEAVE_QUERY_WINDOW_HOURS away
-    - time_to_leave has already fired (no need to re-query)
-
-    `resolve_origin` is the cycle's origin (`_CycleOrigin`), called only
-    once the query is otherwise due; this function does NOT re-read
-    `current-location.json`, so every flight in the same cycle agrees on the
-    user's location.
+    Resolve the cycle's current origin before skipping so a genuine input
+    change can re-query on this very poll. Failures clear the early gate and
+    leave the next flight poll free to retry.
     """
-    if maps is None or time_to_leave_already_fired:
-        return None
+    if maps is None or not eligible:
+        return None, None
     dep_dt = _parse_iso8601(scheduled_dep_time)
     if dep_dt is None:
-        return None
+        return None, None
     if dep_dt - now_utc > timedelta(hours=_TIME_TO_LEAVE_QUERY_WINDOW_HOURS):
-        return None
-    dep_airport = raw_flight.get("depAirport", {})
+        return None, None
+    dep_airport = raw_flight.get("depAirport") or {}
     destination = dep_airport.get("name") or dep_airport.get("code") or ""
     if not destination:
-        return None
+        return None, None
     origin = resolve_origin()
     if not origin:
-        return None
+        return None, None
+    # Use the effective routing strings, not the GPS fix's capture timestamp.
+    # Also invalidate when the live flight's timing or airport identity changes,
+    # even when the scheduled leave-by anchor is still the seeded time.
+    signature = sha256(
+        json.dumps(
+            [
+                origin,
+                destination,
+                dep_airport.get("id"),
+                dep_airport.get("code"),
+                dep_dt.astimezone(UTC).isoformat(),
+                raw_flight.get("scheduledDepTime"),
+                raw_flight.get("depTime"),
+            ]
+        ).encode()
+    ).hexdigest()
+    if early_recheck_allowed and prior_recheck and prior_recheck.get("signature") == signature:
+        raw_deadline = prior_recheck.get("not_before")
+        not_before = _parse_iso8601(raw_deadline) if isinstance(raw_deadline, str) else None
+        if not_before is not None and now_utc < not_before <= now_utc + _EARLY_MAPS_RECHECK:
+            return None, prior_recheck
     try:
         result = maps.travel_time(origin=origin, destination=destination)
     except MapsError as maps_err:
@@ -1553,7 +1583,7 @@ def _maybe_query_travel_time(
             f"flight-assist precheck: maps error for flight: {maps_err}",
             file=sys.stderr,
         )
-        return None
+        return None, None
     except urllib.error.URLError as transport_err:
         # Transient transport failure to Google (network, DNS, API down).
         # Degrade just this maps query — return None so time_to_leave
@@ -1563,8 +1593,15 @@ def _maybe_query_travel_time(
             f"flight-assist precheck: maps transport error: {transport_err}",
             file=sys.stderr,
         )
-        return None
-    return result.in_traffic_seconds or result.duration_seconds
+        return None, None
+    seconds = result.in_traffic_seconds or result.duration_seconds
+    if not early_recheck_allowed or seconds is None:
+        return seconds, None
+    leave_by = dep_dt - timedelta(seconds=seconds, minutes=TIME_TO_LEAVE_BUFFER_MINUTES)
+    not_before = min(now_utc + _EARLY_MAPS_RECHECK, leave_by - _LEAVE_BY_REFRESH_LEAD)
+    if not_before <= now_utc:
+        return seconds, None
+    return seconds, {"signature": signature, "not_before": not_before.isoformat()}
 
 
 def _trim_to_snapshot(raw_flight: dict) -> dict:

@@ -863,6 +863,20 @@ def test_v6_to_v7_flight_migration_bumps_version_snapshot_untouched(state_root: 
     assert raw["schema_version"] == STATE_SCHEMA_VERSION
 
 
+def test_v8_flight_migration_preserves_alert_state_without_seeding_traffic_gate(state_root: Path):
+    state_root.mkdir(parents=True)
+    old = _v6_flight_state(schema_version=8)
+    old["phase_markers"]["time_to_leave_fired"] = True
+    path = state_root / "flight-12345.json"
+    path.write_text(json.dumps(old))
+
+    assert read_flight_state_snapshot(12345) is None
+    assert json.loads(path.read_text()) == old
+    expected = {**old, "schema_version": STATE_SCHEMA_VERSION}
+    assert read_flight_state(12345) == expected
+    assert json.loads(path.read_text()) == expected
+
+
 def test_v6_to_v7_config_migration_bumps_version_without_shape_change(state_root: Path):
     """v6 config files have no shape change at v7 — schema_version bump only."""
     state_root.mkdir(parents=True)

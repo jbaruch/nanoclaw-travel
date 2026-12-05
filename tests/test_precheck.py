@@ -2911,15 +2911,13 @@ def test_flight_with_budget_left_looks_up_the_airport_and_stays_silent_there(
     state_root: Path, monkeypatch
 ):
     """Flight 1 ends at 1 s, inside the lookup flight's reduced start deadline.
-    Flight 2 pays all three calls (25 s, inside the kill) and the fresh fix at
-    BNA suppresses the alert: the reserve defers a flight, it never skips the
-    lookup and lets a presence-less alert through."""
+    Flight 2 checks the fresh fix at BNA and skips Maps and the alert."""
     events, byair, clock = _budget_cycle(
         state_root, monkeypatch, first_flight_seconds=1.0, second_cached=False
     )
     assert byair.get_flight.call_count == 2
     byair.get_airport.assert_called_once_with(98)
-    assert clock["t"] == pytest.approx(21.0)
+    assert clock["t"] == pytest.approx(13.0)
     assert clock["t"] <= _kill_limit()
     assert [e for e in events if e["event"]["reason"] == "time_to_leave"] == []
 
@@ -2970,7 +2968,10 @@ def test_flight_needing_both_the_reader_and_the_lookup_is_not_starved(
     write_active_flights([12345])
     write_config({"home_address": "1 Example Street, Nashville, TN"})
     _write_current_location(
-        state_root, latitude=_BNA_LAT, longitude=_BNA_LON, captured_at=_FRESH_AT_BNA
+        state_root,
+        latitude=_NASHVILLE_DOWNTOWN_LAT,
+        longitude=_NASHVILLE_DOWNTOWN_LON,
+        captured_at=_FRESH_AT_BNA,
     )
     clock = {"t": 0.0}
     monkeypatch.setattr(
@@ -3002,7 +3003,9 @@ def test_flight_needing_both_the_reader_and_the_lookup_is_not_starved(
     assert [(e["day_label"], e["day_label_tz"]) for e in day_before] == [
         ("today", "America/Chicago")
     ]
-    assert [e["event"] for e in events if e["event"]["reason"] == "time_to_leave"] == []
+    assert [e["event"]["missed"] for e in events if e["event"]["reason"] == "time_to_leave"] == [
+        False
+    ]
     assert must(read_flight_state(12345))["last_polled_at"] != "2026-05-18T15:00:00Z"
 
     assert clock["t"] == pytest.approx(25.0)
@@ -3175,7 +3178,7 @@ def test_one_location_snapshot_drives_presence_and_routing_when_host_replaces_it
         client.return_value.get_airport.return_value = _BNA_AIRPORT
         events = precheck._run_cycle(now_utc=now)
     expected = f"{old[0]},{old[1]}" if initial is not None else "1 Example Street, Nashville, TN"
-    assert origins == [expected]
+    assert origins == ([] if initial == "airport" else [expected])
     assert client.return_value.get_airport.call_count == (0 if initial is None else 1)
     leave_notices = [item for item in events if item["event"]["reason"] == "time_to_leave"]
     assert bool(leave_notices) == (initial == "away")
@@ -3205,3 +3208,102 @@ def test_failed_maps_poll_does_not_make_a_later_missed_notice_timely_without_awa
         after = precheck._run_cycle(now_utc=first + timedelta(minutes=10))
     assert client.return_value.get_flight.call_count == 2
     assert not any(item["event"]["reason"] == "time_to_leave" for item in before + after)
+
+
+def test_early_traffic_checks_are_spaced_and_leave_notice_uses_fresh_traffic(
+    state_root: Path, monkeypatch
+):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T10:30:00Z")
+    first = datetime(2026, 5, 18, 14, 55, tzinfo=UTC)
+    early = _FixedTravelMaps(30 * 60).travel_time(origin="", destination="")
+    heavier = _FixedTravelMaps(59 * 60).travel_time(origin="", destination="")
+    maps = MagicMock()
+    maps.travel_time.side_effect = [early, early, heavier, heavier]
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    sent = []
+    with patch("precheck.ByAirClient.from_env") as client:
+        byair = client.return_value
+        byair.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+        for minutes in range(0, 53, 2):
+            now = first + timedelta(minutes=minutes)
+            events = precheck._run_cycle(now_utc=now)
+            notices = [item for item in events if item["event"]["reason"] == "time_to_leave"]
+            if minutes == 0:
+                maps.travel_time.assert_called_once()
+                gate = must(read_flight_state(12345))["traffic_recheck"]
+                assert set(gate) == {"signature", "not_before"}
+            if minutes == 52:
+                assert len(notices) == 1
+                assert notices[0]["event"]["missed"] is False
+                assert notices[0]["event"]["leave_by"] == "2026-05-18T15:46:00+00:00"
+                assert notices[0]["event"]["travel_time_minutes"] == 59
+                assert precheck._deliver(
+                    notices, now_utc=now, time_left=lambda: 75, send=sent.append
+                ) == {"sent": 1, "send_failed": []}
+            else:
+                assert notices == []
+        assert byair.get_flight.call_count == 27
+        assert maps.travel_time.call_count == 4
+        assert "59 min drive with current traffic" in sent[0]
+        assert precheck._run_cycle(now_utc=first + timedelta(minutes=54)) == []
+        assert maps.travel_time.call_count == 4
+
+
+@pytest.mark.parametrize("changed", ["gps", "destination", "scheduled", "live_departure"])
+def test_early_traffic_gate_requeries_on_changed_inputs(state_root: Path, monkeypatch, changed):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T12:30:00Z")
+    first = datetime(2026, 5, 18, 13, 0, tzinfo=UTC)
+    maps = MagicMock(wraps=_FixedTravelMaps(30 * 60))
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    raw = _bna_flight(computed_status="check_in_open")
+
+    def gps(now, lat):
+        _write_current_location(
+            state_root, latitude=lat, longitude=_NASHVILLE_DOWNTOWN_LON, captured_at=now.isoformat()
+        )
+
+    with patch("precheck.ByAirClient.from_env") as client:
+        byair = client.return_value
+        byair.get_flight.return_value = raw
+        byair.get_airport.return_value = _BNA_AIRPORT
+        gps(first, _NASHVILLE_DOWNTOWN_LAT)
+        precheck._run_cycle(now_utc=first)
+        gps(first + timedelta(minutes=2), _NASHVILLE_DOWNTOWN_LAT)
+        precheck._run_cycle(now_utc=first + timedelta(minutes=2))
+        maps.travel_time.assert_called_once()  # a newer timestamp alone is not a route change
+        if changed == "gps":
+            gps(first + timedelta(minutes=4), _NASHVILLE_DOWNTOWN_LAT + 0.01)
+        elif changed == "destination":
+            raw["depAirport"]["name"] = "Different Airport"
+        elif changed == "scheduled":
+            state = must(read_flight_state(12345))
+            state["scheduled_dep_time"] = "2026-05-18T17:20:00+00:00"
+            write_flight_state(state)
+        else:
+            raw["depTime"] = "2026-05-18T17:20:00+00:00"
+        precheck._run_cycle(now_utc=first + timedelta(minutes=4))
+        assert maps.travel_time.call_count == 2
+        assert byair.get_flight.call_count == 3
+
+
+def test_failed_early_refresh_retries_on_the_next_flight_poll(state_root: Path, monkeypatch):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T12:30:00Z")
+    first = datetime(2026, 5, 18, 13, 0, tzinfo=UTC)
+    estimate = _FixedTravelMaps(30 * 60).travel_time(origin="", destination="")
+    maps = MagicMock()
+    maps.travel_time.side_effect = [
+        estimate,
+        precheck.MapsError("UNAVAILABLE", "synthetic transient map failure"),
+        estimate,
+    ]
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+        precheck._run_cycle(now_utc=first)
+        precheck._run_cycle(now_utc=first + timedelta(minutes=2))
+        maps.travel_time.assert_called_once()
+        precheck._run_cycle(now_utc=first + timedelta(minutes=30))
+        assert "traffic_recheck" not in must(read_flight_state(12345))
+        precheck._run_cycle(now_utc=first + timedelta(minutes=32))
+        assert maps.travel_time.call_count == 3
+        assert "traffic_recheck" in must(read_flight_state(12345))

@@ -1,5 +1,9 @@
 # Changelog
 
+### Flight Assist
+
+- Reduce redundant early Maps checks without changing flight polling or using stored estimates to send notices. The owner migrates flight records and the active-flight index from v8 to v9 on read, preserving existing snapshots and notice markers.
+
 ## 0.3.24 — 2026-12-04
 
 - fix(travel): Route same-day meetings without lodging (#406)
