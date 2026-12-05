@@ -69,7 +69,7 @@ from drive_decision import (  # noqa: E402
     TripVerdict,
 )
 from lodging import CHECK_IN, CHECK_OUT, hotel_name, lodging_role  # noqa: E402
-from reconcile import DesiredBlock, HeldLeg  # noqa: E402
+from reconcile import DesiredBlock, HeldLeg, RouteAdmission  # noqa: E402
 from trip_key import trip_key  # noqa: E402
 from trip_origin import parse_schedule_time  # noqa: E402
 
@@ -570,6 +570,10 @@ def _outbound_anchor(trip: DriveTrip, ctx: TripContext) -> datetime:
     return ctx.onward_start or trip.check_in
 
 
+def _lodging_return_anchor(trip: DriveTrip, ctx: TripContext) -> datetime | None:
+    return max((when for when in (trip.check_out, ctx.trailing_end) if when), default=None)
+
+
 def _return_anchor(trip: DriveTrip, ctx: TripContext) -> datetime | None:
     """When the return leaves: from the venue of a released-room last drive,
     else the later of check-out and the last local drive — `_return_block`'s
@@ -577,8 +581,7 @@ def _return_anchor(trip: DriveTrip, ctx: TripContext) -> datetime | None:
     released = _released_return(trip, ctx)
     if released is not None:
         return released.start
-    candidates = [when for when in (trip.check_out, ctx.trailing_end) if when is not None]
-    return max(candidates) if candidates else None
+    return _lodging_return_anchor(trip, ctx)
 
 
 def _outbound_block(
@@ -630,11 +633,9 @@ def _return_block(
     returns to a lodging already checked out of, so the drive home starts at
     the venue rather than doubling back to a room the operator has released.
     """
+    depart_after = depart_after or _lodging_return_anchor(trip, ctx)
     if depart_after is None:
-        candidates = [when for when in (trip.check_out, ctx.trailing_end) if when is not None]
-        if not candidates:
-            return None
-        depart_after = max(candidates)
+        return None
     return DesiredBlock(
         identity=trip.key,
         kind=KIND_RETURN,
@@ -657,6 +658,7 @@ def lodging_desired_blocks(
     verdicts: dict[str, TripVerdict],
     contexts: dict[str, TripContext] | None = None,
     now: datetime,
+    admission: RouteAdmission | None = None,
 ) -> tuple[list[DesiredBlock], list[str], list[TripPlan], list[HeldLeg]]:
     """Plan the getting-there legs for each flight-less trip.
 
@@ -753,6 +755,8 @@ def lodging_desired_blocks(
         return blocks, skipped, plans, held
 
     for trip in trips:
+        # The classification route is also evidence for driving_trips, even
+        # when its actual outer leg goes directly to a venue instead.
         outbound_drive = route(home_address, trip.address)
         if outbound_drive is None:
             hold_trip(trip, f"lodging {trip.key}: home→lodging route failed")
@@ -777,7 +781,17 @@ def lodging_desired_blocks(
             # instead and absorb that local leg. A route failure to the venue
             # falls back to the hotel rather than dropping the leg.
             out = ctx.first_out
-            direct_out = route(home_address, out.venue) if out is not None else None
+            direct_out = None
+            if out is not None:
+                direct_out = (
+                    admission.planned_span(
+                        trip.key, KIND_OUTBOUND, home_address, out.venue, out.end
+                    )
+                    if admission is not None
+                    else None
+                )
+                if direct_out is None:
+                    direct_out = route(home_address, out.venue)
             if out is not None and direct_out is None:
                 skipped.append(
                     f"lodging {trip.key} outbound: home→{out.label} route failed — "
@@ -817,7 +831,15 @@ def lodging_desired_blocks(
             returning: DesiredBlock | None = None
             absorbs_back: tuple[str, str] | None = None
             if released is not None:
-                direct_home = route(released.venue, home_address)
+                direct_home = (
+                    admission.planned_span(
+                        trip.key, KIND_RETURN, released.venue, home_address, released.start
+                    )
+                    if admission is not None
+                    else None
+                )
+                if direct_home is None:
+                    direct_home = route(released.venue, home_address)
                 if direct_home is None:
                     skipped.append(
                         f"lodging {trip.key} return: {released.label}→home route failed — "
@@ -835,7 +857,19 @@ def lodging_desired_blocks(
                     )
                     absorbs_back = released.key
             if returning is None:
-                return_drive = route(trip.address, home_address)
+                return_drive = (
+                    admission.planned_span(
+                        trip.key,
+                        KIND_RETURN,
+                        trip.address,
+                        home_address,
+                        _lodging_return_anchor(trip, ctx),
+                    )
+                    if admission is not None
+                    else None
+                )
+                if return_drive is None:
+                    return_drive = route(trip.address, home_address)
                 if return_drive is None:
                     reason = f"lodging {trip.key}: lodging→home route failed"
                     hold(trip, KIND_RETURN, _return_anchor(trip, ctx), reason)

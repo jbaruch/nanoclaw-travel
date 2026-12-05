@@ -82,7 +82,7 @@ from meeting_source import (  # noqa: E402
 from normalize import flight_from_byair  # noqa: E402
 from postarrival import PostarrivalMeeting, postarrival_meetings_from  # noqa: E402
 from prep_window import PrepWindows, prep_targets  # noqa: E402
-from reconcile import DesiredBlock, HeldLeg, ReconcilePlan  # noqa: E402
+from reconcile import DesiredBlock, HeldLeg, ReconcilePlan, RouteAdmission  # noqa: E402
 from shadow import plan_counts, render_plan  # noqa: E402
 from tripit_flights import flights_from_schedule  # noqa: E402
 from unplanned_notices import due_notices  # noqa: E402
@@ -171,6 +171,10 @@ def attendance_nearby(
                 or not row.venue_location
                 or not row.covers_time(raw.get("id"), event.start, event.end)
             ):
+                continue
+            # With no proximity evidence, covers() checks the configured
+            # aliases (including the spaced-dash room form) on its own.
+            if row.covers(raw.get("id"), event.location, event.start, event.end):
                 continue
             pair = (row.venue_location, event.location)
             if pair in asked:
@@ -1569,6 +1573,7 @@ def _plan_lodging_legs(
     now: datetime,
     meeting_blocks: list[DesiredBlock],
     verdicts: dict | None = None,
+    admission: RouteAdmission | None = None,
 ) -> tuple[list[DesiredBlock], list[str], list[str], list[DesiredBlock], list[HeldLeg]]:
     """Plan the getting-there legs of every flight-less trip. The I/O half.
 
@@ -1606,6 +1611,7 @@ def _plan_lodging_legs(
         verdicts=verdicts,
         contexts=context_from_blocks(trips, meeting_blocks),
         now=now,
+        admission=admission,
     )
 
     questions: list[str] = []
@@ -1827,6 +1833,28 @@ def _run_sweep() -> dict:
         dep = flight.effective_dep
         return any(abs((be - dep).total_seconds()) < 1800 for be in boarding_ends)
 
+    # --- current blocks ---
+    # The fetch MUST cover every desired airport leg. Those legs are anchored to
+    # flight times across the whole itinerary (months out), with no future bound,
+    # so a fixed +21d window left every farther leg unmatched — a fresh block each
+    # sweep, never deduped: the far-future duplicate storm. Extend time_max past
+    # the last flight so reconcile can see and drain those piles. The +21d floor
+    # keeps a sensible minimum when the itinerary is empty or entirely near-term.
+    blocks_time_max = now + timedelta(days=21)
+    latest_flight = _latest_itinerary_instant(records, tripit_flights)
+    if latest_flight is not None:
+        blocks_time_max = max(blocks_time_max, latest_flight + timedelta(days=1))
+    raw = calendar.find_events(
+        _find_events_args(
+            calendar_id="primary",
+            time_min=(now - timedelta(days=2)).isoformat(),
+            time_max=blocks_time_max.isoformat(),
+        )
+    )
+    current_blocks = [b for b in (parse_block(e) for e in _items(raw)) if b is not None]
+
+    admission = RouteAdmission(current_blocks, now=now)
+
     # --- meeting side: fetch calendar, mask flights by IDENTITY (R5), scan ---
     # scan() requires a non-empty home_address. If neither the config nor the
     # user_profile provided one (#162), SKIP the meeting side with a diagnostic
@@ -1941,6 +1969,7 @@ def _run_sweep() -> dict:
             booked=booked_trips(schedule),
             prep_arrival=prep_arrival,
             prep_unavailable=prep_unavailable,
+            admission=admission,
         )
     else:
         meeting_skipped = [
@@ -1955,6 +1984,7 @@ def _run_sweep() -> dict:
         now=now,
         window=SWEEP_WINDOW,
         busy_windows=busy_windows,
+        admission=admission,
     )
     meeting_blocks.extend(attendance_blocks)
     meeting_skipped.extend(attendance_skipped)
@@ -1977,27 +2007,8 @@ def _run_sweep() -> dict:
         now=now,
         meeting_blocks=meeting_blocks,
         verdicts=sweep_verdicts,
+        admission=admission,
     )
-
-    # --- current blocks ---
-    # The fetch MUST cover every desired airport leg. Those legs are anchored to
-    # flight times across the whole itinerary (months out), with no future bound,
-    # so a fixed +21d window left every farther leg unmatched — a fresh block each
-    # sweep, never deduped: the far-future duplicate storm. Extend time_max past
-    # the last flight so reconcile can see and drain those piles. The +21d floor
-    # keeps a sensible minimum when the itinerary is empty or entirely near-term.
-    blocks_time_max = now + timedelta(days=21)
-    latest_flight = _latest_itinerary_instant(records, tripit_flights)
-    if latest_flight is not None:
-        blocks_time_max = max(blocks_time_max, latest_flight + timedelta(days=1))
-    raw = calendar.find_events(
-        _find_events_args(
-            calendar_id="primary",
-            time_min=(now - timedelta(days=2)).isoformat(),
-            time_max=blocks_time_max.isoformat(),
-        )
-    )
-    current_blocks = [b for b in (parse_block(e) for e in _items(raw)) if b is not None]
 
     # Validate freshness against the location read, not the start of the sweep.
     live_fix = _live_location_fix(datetime.now(UTC), MAX_LIVE_ORIGIN_AGE_MINUTES)

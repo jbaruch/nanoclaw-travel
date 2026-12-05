@@ -16,7 +16,7 @@ the day the suite runs.
 from __future__ import annotations
 
 import sys
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Self
@@ -37,6 +37,7 @@ import reconcile_sweep  # noqa: E402
 import skip_state  # noqa: E402
 import state  # noqa: E402
 import trip_origin  # noqa: E402
+from calendar_apply import build_create_args  # noqa: E402
 from operator_tz import OperatorTz  # noqa: E402
 from reconcile import ReconcilePlan  # noqa: E402
 
@@ -107,6 +108,7 @@ def _stub_live_clients(monkeypatch, reader, state_dir: Path) -> dict:
         booked=None,
         prep_arrival=None,
         prep_unavailable=frozenset(),
+        admission=None,
     ):
         captured["display_tz"] = display_tz
         captured["prep_arrival"] = prep_arrival
@@ -151,8 +153,6 @@ def test_sweep_passes_none_when_the_reader_has_no_zone(monkeypatch, tmp_path):
 
 
 def test_home_metro_placeholder_routes_meeting_from_current_home(monkeypatch, tmp_path):
-    from datetime import timedelta
-
     import addresses
     import home_address
 
@@ -218,6 +218,86 @@ def test_home_metro_placeholder_routes_meeting_from_current_home(monkeypatch, tm
     assert returning.origin == "42 Example Ave"
     assert returning.destination == "12 Example St"
     assert returning.end == datetime(2026, 9, 11, 19, 40, tzinfo=UTC)
+
+
+def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch, tmp_path):
+    real_meeting_blocks = reconcile_sweep.meeting_desired_blocks
+    real_build_plan = reconcile_sweep.build_plan
+    _stub_live_clients(monkeypatch, lambda: None, tmp_path)
+    monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meeting_blocks)
+    monkeypatch.setattr(reconcile_sweep, "build_plan", real_build_plan)
+    monkeypatch.setattr(reconcile_sweep, "_ev_adjuster", lambda *_: None)
+    now = _FrozenDatetime.now(UTC)
+
+    def meeting(identity, venue, hours):
+        start = now + timedelta(hours=hours)
+        return {
+            "id": identity,
+            "summary": identity,
+            "location": venue,
+            "start": {"dateTime": start.isoformat()},
+            "end": {"dateTime": (start + timedelta(hours=1)).isoformat()},
+        }
+
+    event = meeting("one", "First venue", 48)
+    events = [event]
+    owned = []
+    calls = []
+    plans = []
+
+    def travel_time(origin, dest):
+        calls.append((origin, dest))
+        return maps_client.TravelTime(1800, 1800, 1.0, 1000, origin, dest, "google")
+
+    monkeypatch.setattr(
+        maps_client.MapsClient,
+        "from_env",
+        classmethod(lambda cls, **_: SimpleNamespace(travel_time=travel_time)),
+    )
+    monkeypatch.setattr(_EmptyFetcher, "fetch_window", lambda self, **_: events)
+    monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
+    monkeypatch.setattr(
+        reconcile_sweep,
+        "finish_sweep",
+        lambda plan, *_args, **_kwargs: plans.append(plan) or {"data": {}},
+    )
+
+    reconcile_sweep._run_sweep()
+    home = "12 Example St"
+    assert calls == [(home, "First venue"), ("First venue", home)]
+    assert len(plans[-1].creates) == 2
+    owned.extend(
+        {"id": entry.desired.kind, **build_create_args(entry.desired, calendar_id="primary")}
+        for entry in plans[-1].creates
+    )
+
+    class HalfHourLater(_FrozenDatetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(minutes=30)
+
+    monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
+    calls.clear()
+    reconcile_sweep._run_sweep()
+    assert calls == []
+    assert plans[-1].is_noop
+
+    events[:] = [meeting("one", "Moved venue", 48), meeting("two", "New venue", 72)]
+    reconcile_sweep._run_sweep()
+    assert calls == [
+        (home, "Moved venue"),
+        ("Moved venue", home),
+        (home, "New venue"),
+        ("New venue", home),
+    ]
+    assert len(plans[-1].creates) == len(plans[-1].updates) == 2
+    assert not plans[-1].deletes
+
+    calls.clear()
+    events.clear()
+    reconcile_sweep._run_sweep()
+    assert calls == []
+    assert {item.event_id for item in plans[-1].deletes} == {"meeting_outbound", "meeting_return"}
 
 
 def _overlap_sweep(monkeypatch, tmp_path, events, minutes, driving=()):
@@ -530,11 +610,15 @@ def test_unknown_attendance_schema_stops_sweep_before_apply(monkeypatch, tmp_pat
     assert path.read_text() == raw
 
 
-def test_live_sweep_uses_route_distance_and_measured_ev_time_before_single_reconcile(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("charging", "repeat_distance_available"),
+    [(True, True), (False, True), (False, False)],
+    ids=["charging", "no-charging", "no-repeat-distance"],
+)
+def test_ev_enabled_sweep_measures_route_distance_on_repeat(
+    monkeypatch, tmp_path, charging, repeat_distance_available
 ):
     import tesla_planning
-    from calendar_apply import build_create_args
     from ev_charging import EnergySample
     from maps_client import TravelTime
 
@@ -575,15 +659,23 @@ def test_live_sweep_uses_route_distance_and_measured_ev_time_before_single_recon
         ],
     )
     routes = []
+    owned = []
+    distance_meters = 395000 if charging else 17000
+    duration = 10800 if charging else 1800
 
     class Maps:
         def travel_time(self, origin, destination):
             routes.append((origin, destination))
-            return TravelTime(10800, None, 1, 395000, origin, destination, "google")
+            if distance_meters is None:
+                raise maps_client.MapsError("MALFORMED_RESPONSE", "Missing distance")
+            return TravelTime(duration, None, 1, distance_meters, origin, destination, "google")
 
     monkeypatch.setattr(maps_client.MapsClient, "from_env", classmethod(lambda cls, **_: Maps()))
+    monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
     selectors = []
+    route_counts_at_selection = []
     departures = []
+    unavailable = []
 
     class Provider:
         def __init__(self, *, now, configured):
@@ -592,6 +684,7 @@ def test_live_sweep_uses_route_distance_and_measured_ev_time_before_single_recon
 
         def vehicle(self, selector):
             selectors.append(selector)
+            route_counts_at_selection.append(len(routes))
             return "Car"
 
         def estimate(self, vehicle, distance, departure):
@@ -602,7 +695,7 @@ def test_live_sweep_uses_route_distance_and_measured_ev_time_before_single_recon
             return []
 
         def unavailable(self):
-            raise AssertionError("Synthetic complete provider must not be held")
+            unavailable.append(True)
 
     monkeypatch.setattr(tesla_planning, "TeslaPlanning", Provider)
     monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meetings)
@@ -615,15 +708,51 @@ def test_live_sweep_uses_route_distance_and_measured_ev_time_before_single_recon
     assert len(plans) == 1 and len(plans[0].creates) == 2
     blocks = {create.desired.kind: create.desired for create in plans[0].creates}
     out = blocks["meeting_outbound"]
-    assert out.start == datetime(2026, 9, 11, 14, 30, tzinfo=UTC)
     assert out.end == datetime(2026, 9, 11, 18, tzinfo=UTC)
-    assert out.baseline_seconds == 10800
-    assert (
-        "1 charging stop, ~30 min" in build_create_args(out, calendar_id="primary")["description"]
-    )
+    assert out.baseline_seconds == duration
+    assert out.start == out.end - timedelta(seconds=duration, minutes=30 if charging else 0)
+    native = build_create_args(out, calendar_id="primary")
+    assert ("1 charging stop, ~30 min" in native["description"]) == charging
     assert selectors == ["Car", "Car"]
-    assert len(routes) == 2  # distance and duration share the actual maps results
+    assert route_counts_at_selection == [2, 2]
+    expected_pairs = [("12 Example St", "Far venue"), ("Far venue", "12 Example St")]
+    assert routes == expected_pairs  # distance and duration share the actual Maps results
     assert departures[-1][2] == out.start
+    expected_km = 395 if charging else 17
+    assert {distance for _, distance, _ in departures} == {expected_km}
+    assert not unavailable
+    owned.extend(
+        {"id": block.kind, **build_create_args(block, calendar_id="primary")}
+        for block in blocks.values()
+    )
+
+    class HalfHourLater(_FrozenDatetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(minutes=30)
+
+    monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
+    routes.clear()
+    selectors.clear()
+    route_counts_at_selection.clear()
+    departures.clear()
+    if not repeat_distance_available:
+        distance_meters = None
+    reconcile_sweep._run_sweep()
+
+    # A plain Calendar block might save its traffic lookup, but not the
+    # measured distance EV needs. A missing provider distance isn't inferred.
+    assert routes == (expected_pairs if repeat_distance_available else expected_pairs[:1])
+    assert selectors == ["Car", "Car"]
+    if not charging:
+        assert route_counts_at_selection == [0, 0]  # Maps reads came from EV, not leg planning.
+    assert plans[-1].is_noop
+    if repeat_distance_available:
+        assert {distance for _, distance, _ in departures} == {expected_km}
+        assert not unavailable
+    else:
+        assert not departures
+        assert unavailable
 
 
 def test_invalid_ev_preferences_hold_drive_sweep_before_clients(monkeypatch, tmp_path):

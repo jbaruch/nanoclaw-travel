@@ -24,7 +24,7 @@ from conference_attendance import (  # noqa: E402
 )
 from engine import itinerary_for  # noqa: E402
 from meeting_source import meeting_desired_blocks  # noqa: E402
-from reconcile import plan_reconcile  # noqa: E402
+from reconcile import RouteAdmission, plan_reconcile  # noqa: E402
 from reconcile_sweep import (  # noqa: E402
     _calendar_busy_windows,
     build_sweep_payload,
@@ -268,8 +268,11 @@ def test_unknown_and_damaged_stores_preserve_bytes_and_inode(tmp_path, monkeypat
 
 def test_calendar_pair_and_outside_drives_repeat_without_duplicate_or_skip_notice():
     attendance, itinerary = model()
+    now = NOW - timedelta(hours=4)
+    calls = []
 
-    def route(_a, _b):
+    def route(a, b):
+        calls.append((a, b))
         return timedelta(minutes=20)
 
     meetings = scan(
@@ -277,19 +280,25 @@ def test_calendar_pair_and_outside_drives_repeat_without_duplicate_or_skip_notic
             event("onsite", "Booth - ExampleConf", 10, 11),
             event("outside", "Outside Office", 13, 14),
         ],
-        now=NOW,
+        now=now,
         home_address="Home",
         attendances=(attendance,),
         anchor_for=lambda at: meeting_anchor(itinerary, at),
     )
     meeting_blocks, skipped, held = meeting_desired_blocks(meetings, route=route)
     commutes, _, commute_held = attendance_desired_blocks(
-        (attendance,), itinerary=itinerary, route=route, now=NOW, window=timedelta(days=2)
+        (attendance,), itinerary=itinerary, route=route, now=now, window=timedelta(days=2)
     )
     assert commute_held == held == []
     desired = meeting_blocks + commutes
     assert len(desired) == 4
-    plan = plan_reconcile(desired, [], now=NOW)
+    assert calls == [
+        (VENUE, "Outside Office"),
+        ("Outside Office", VENUE),
+        (HOTEL, VENUE),
+        (VENUE, HOTEL),
+    ]
+    plan = plan_reconcile(desired, [], now=now)
 
     class Calendar:
         def __init__(self):
@@ -301,10 +310,25 @@ def test_calendar_pair_and_outside_drives_repeat_without_duplicate_or_skip_notic
             return native
 
     calendar = Calendar()
-    applied = apply_plan(plan, calendar=calendar, now=NOW, creation_clock=lambda: NOW)
+    applied = apply_plan(plan, calendar=calendar, now=now, creation_clock=lambda: now)
     current = [parse_block(e) for e in calendar.events]
     assert all(b is not None for b in current)
-    again = plan_reconcile(desired, [b for b in current if b is not None], now=NOW)
+    owned = [b for b in current if b is not None]
+    later = now + timedelta(minutes=30)
+    admission = RouteAdmission(owned, now=later)
+    calls.clear()
+    meeting_blocks, _, held = meeting_desired_blocks(meetings, route=route, admission=admission)
+    commutes, _, commute_held = attendance_desired_blocks(
+        (attendance,),
+        itinerary=itinerary,
+        route=route,
+        now=later,
+        window=timedelta(days=2),
+        admission=admission,
+    )
+    assert calls == []
+    assert len(commutes) == 2 and commute_held == held == []
+    again = plan_reconcile(meeting_blocks + commutes, owned, now=later)
     assert again.creates == again.updates == again.deletes == ()
     payload = build_sweep_payload(applied, skipped)
     assert len(calendar.events) == 4
@@ -1034,6 +1058,8 @@ def test_venue_distance_is_asked_once_per_pair_in_window_and_failures_are_not_ne
 
     near = attendance_nearby(
         [
+            event("exact", "  EXAMPLECONF  "),
+            event("compound-exact", "Booth - ExampleConf"),
             event("one", "Room 52A"),
             event("two", "Room 52A"),
             event("three", "Across town"),
