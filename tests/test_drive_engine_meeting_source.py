@@ -18,13 +18,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
 sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
 
-from block_codec import build_extended_properties  # noqa: E402
+from block_codec import build_extended_properties, parse_block  # noqa: E402
+from calendar_apply import build_create_args  # noqa: E402
 from meeting_source import (  # noqa: E402
     TripPresence,
     booked_trips,
     exclude_drive_block_events,
     meeting_desired_blocks,
 )
+from reconcile import RouteAdmission  # noqa: E402
 
 UTC = UTC
 
@@ -671,3 +673,22 @@ def test_a_bridge_drive_that_exactly_fits_before_prep_retargets():
     assert skipped == []
     assert blocks[0].anchor == QCON_PREP
     assert blocks[0].start == QCON_TALK - timedelta(minutes=50)
+
+
+def test_repeat_bridge_uses_fresh_fit_even_when_the_prior_prep_target_matches():
+    meetings = [_bridged(50)]
+    prep = {"qcon": QCON_PREP}
+    (first,), _, _ = meeting_desired_blocks(meetings, route=const_route(20), prep_arrival=prep)
+    assert first.anchor == QCON_PREP
+    current = parse_block({"id": "bridge", **build_create_args(first, calendar_id="primary")})
+    assert current is not None
+
+    (repeat,), skipped, held = meeting_desired_blocks(
+        meetings,
+        route=const_route(25),
+        prep_arrival=prep,
+        admission=RouteAdmission([current], now=QCON_PREP - timedelta(days=1)),
+    )
+    assert repeat.anchor == QCON_TALK
+    assert repeat.start == QCON_TALK - timedelta(minutes=25)
+    assert skipped and not held

@@ -36,7 +36,7 @@ if str(_BUNDLE_DIR) not in sys.path:
     sys.path.insert(0, str(_BUNDLE_DIR))
 
 from block_codec import parse_block  # noqa: E402
-from reconcile import DesiredBlock, HeldLeg  # noqa: E402
+from reconcile import DesiredBlock, HeldLeg, RouteAdmission  # noqa: E402
 from scan import _MARKER_RE, same_place  # noqa: E402
 
 # A drive block's human summary always starts with this.
@@ -254,6 +254,7 @@ def meeting_desired_blocks(
     booked: list[tuple[datetime, datetime]] | None = None,
     prep_arrival: Mapping[str, datetime] | None = None,
     prep_unavailable: frozenset[str] = frozenset(),
+    admission: RouteAdmission | None = None,
 ) -> tuple[list[DesiredBlock], list[str], list[HeldLeg]]:
     """Turn scan `MeetingClass` results into unified meeting `DesiredBlock`s.
 
@@ -381,7 +382,21 @@ def meeting_desired_blocks(
             if same_place(origin, destination):
                 skipped.append(f"{tag}: origin is the destination — no drive")
                 continue
-            drive = route(origin, destination)
+            gap = getattr(leg, "gap_seconds", None)
+            returning = leg.direction == "return"
+            arrive_by = leg.arrive_by
+            prep_start = prep.get(meeting.meeting_id) if not returning else None
+            if prep_start is not None and (arrive_by is None or prep_start >= arrive_by):
+                prep_start = None
+            target = leg.depart_after if returning else prep_start or arrive_by
+            # A timed bridge needs current reachability evidence, even if the
+            # Calendar block would match the preferred arrival target.
+            prior = (
+                admission.planned_span(meeting.meeting_id, kind, origin, destination, target)
+                if admission is not None and not isinstance(gap, int)
+                else None
+            )
+            drive = prior if prior is not None else route(origin, destination)
             if drive is None:
                 _hold(skipped, held, meeting, leg, kind, f"{tag}: route failed")
                 continue
@@ -399,7 +414,6 @@ def meeting_desired_blocks(
                 skipped.append(f"{tag}: route at or below one minute — no drive")
                 continue
 
-            gap = getattr(leg, "gap_seconds", None)
             # Carry the measured gap evidence through any earlier policy hold.
             exceeded_gap = gap if isinstance(gap, int) and drive.total_seconds() > gap else None
             road_trip = drive > max_reasonable_drive and meeting.meeting_id not in presence
@@ -450,24 +464,20 @@ def meeting_desired_blocks(
                 continue
 
             prep_for: datetime | None = None
-            if leg.direction == "return":
-                depart_after: datetime | None = leg.depart_after
-                if depart_after is None:
+            if returning:
+                if target is None:
                     _hold(
                         skipped, held, meeting, leg, kind, f"{tag}: return leg missing depart_after"
                     )
                     continue
-                start, end, anchor = depart_after, depart_after + drive, depart_after
+                start, end, anchor = target, target + drive, target
             else:
-                arrive_by: datetime | None = leg.arrive_by
-                if arrive_by is None:
+                if arrive_by is None or target is None:
                     _hold(
                         skipped, held, meeting, leg, kind, f"{tag}: arrival leg missing arrive_by"
                     )
                     continue
-                target = arrive_by
-                prep_start = prep.get(meeting.meeting_id)
-                if prep_start is not None and prep_start < arrive_by:
+                if prep_start is not None:
                     # Arrive by the Prep start (#381). A bridge drive must still
                     # leave after the previous meeting ends.
                     if isinstance(gap, int) and drive > timedelta(seconds=gap) - (
@@ -478,8 +488,9 @@ def meeting_desired_blocks(
                             "previous meeting can't reach the talk-prep Prep start — "
                             "arriving by the talk start"
                         )
+                        target = arrive_by
                     else:
-                        target, prep_for = prep_start, arrive_by
+                        prep_for = arrive_by
                 start, end, anchor = target - drive, target, target
 
             blocks.append(

@@ -36,6 +36,7 @@ import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -82,7 +83,7 @@ from meeting_source import (  # noqa: E402
 from normalize import flight_from_byair  # noqa: E402
 from postarrival import PostarrivalMeeting, postarrival_meetings_from  # noqa: E402
 from prep_window import PrepWindows, prep_targets  # noqa: E402
-from reconcile import DesiredBlock, HeldLeg, ReconcilePlan  # noqa: E402
+from reconcile import DesiredBlock, HeldLeg, ReconcilePlan, RouteAdmission  # noqa: E402
 from shadow import plan_counts, render_plan  # noqa: E402
 from tripit_flights import flights_from_schedule  # noqa: E402
 from unplanned_notices import due_notices  # noqa: E402
@@ -171,6 +172,10 @@ def attendance_nearby(
                 or not row.venue_location
                 or not row.covers_time(raw.get("id"), event.start, event.end)
             ):
+                continue
+            # With no proximity evidence, covers() checks the configured
+            # aliases (including the spaced-dash room form) on its own.
+            if row.covers(raw.get("id"), event.location, event.start, event.end):
                 continue
             pair = (row.venue_location, event.location)
             if pair in asked:
@@ -690,7 +695,47 @@ def _on_path(name: str) -> None:
         sys.path.insert(0, str(target))
 
 
-def _ev_adjuster(config, route, distances, now, busy_windows=()):
+class _EVVehicles:
+    """Share lazy vehicle selection between route admission and charging."""
+
+    def __init__(self, preferences, now):
+        self.preferences = preferences
+        self.now = now
+        self.resolved: dict[str | None, str | None] = {}
+
+    @cached_property
+    def provider(self):
+        from tesla_planning import TeslaPlanning
+
+        return TeslaPlanning(now=self.now, configured=self.preferences is not None)
+
+    def selector(self, identity: str) -> tuple[bool, str | None]:
+        if (preferences := self.preferences) is None:
+            return True, None
+        driver = preferences["event_drivers"].get(identity)
+        event_vehicle = preferences["event_vehicles"].get(identity)
+        person_vehicle = preferences["person_vehicles"].get(driver)
+        if (event_vehicle and person_vehicle and event_vehicle != person_vehicle) or (
+            driver and not person_vehicle and not event_vehicle
+        ):
+            return False, None
+        return True, event_vehicle or person_vehicle or preferences["default_vehicle"]
+
+    def vehicle(self, selector: str | None) -> str | None:
+        if selector not in self.resolved:
+            self.resolved[selector] = self.provider.vehicle(selector)
+        return self.resolved[selector]
+
+    def needs_live_route(self, identity: str, start: datetime) -> bool:
+        from ev_charging import FORECAST_HORIZON
+
+        if start > self.now + FORECAST_HORIZON:
+            return False
+        valid, selector = self.selector(identity)
+        return valid and self.vehicle(selector) is not None
+
+
+def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
     """One read-only Tesla adapter for this complete sweep, never a state writer."""
     from ev_charging import (
         FORECAST_HORIZON,
@@ -700,9 +745,9 @@ def _ev_adjuster(config, route, distances, now, busy_windows=()):
         PlanningOptions,
         adjust_charging,
     )
-    from tesla_planning import TeslaPlanning
 
     preferences = config.get("ev_planning")
+    vehicles = vehicles if vehicles is not None else _EVVehicles(preferences, now)
     options = PlanningOptions()
     charges = []
     if preferences is not None:
@@ -728,7 +773,7 @@ def _ev_adjuster(config, route, distances, now, busy_windows=()):
     def adjust(blocks, windows, current, held=()):
         if not blocks:
             return blocks, []
-        provider = TeslaPlanning(now=now, configured=preferences is not None)
+        provider = vehicles.provider
         selected = {}
         resolved_selectors = {}
         unavailable_keys = set()
@@ -736,21 +781,12 @@ def _ev_adjuster(config, route, distances, now, busy_windows=()):
             if block.end <= now or block.start > now + FORECAST_HORIZON:
                 unavailable_keys.add((block.identity, block.kind))
                 continue
-            selector = None
-            if preferences is not None:
-                driver = preferences["event_drivers"].get(block.identity)
-                event_vehicle = preferences["event_vehicles"].get(block.identity)
-                person_vehicle = preferences["person_vehicles"].get(driver)
-                if event_vehicle and person_vehicle and event_vehicle != person_vehicle:
-                    provider.unavailable()
-                    unavailable_keys.add((block.identity, block.kind))
-                    continue
-                selector = event_vehicle or person_vehicle or preferences["default_vehicle"]
-                if driver and not person_vehicle and not event_vehicle:
-                    provider.unavailable()
-                    unavailable_keys.add((block.identity, block.kind))
-                    continue
-            vehicle = provider.vehicle(selector)
+            valid, selector = vehicles.selector(block.identity)
+            if not valid:
+                provider.unavailable()
+                unavailable_keys.add((block.identity, block.kind))
+                continue
+            vehicle = vehicles.vehicle(selector)
             if vehicle is not None:
                 selected[(block.identity, block.kind)] = vehicle
                 resolved_selectors[selector] = vehicle
@@ -781,16 +817,9 @@ def _ev_adjuster(config, route, distances, now, busy_windows=()):
         from block_codec import parse_ev_note
 
         def possible_vehicle(identity):
-            selector = None
-            if preferences is not None:
-                driver = preferences["event_drivers"].get(identity)
-                event_vehicle = preferences["event_vehicles"].get(identity)
-                person_vehicle = preferences["person_vehicles"].get(driver)
-                if (event_vehicle and person_vehicle and event_vehicle != person_vehicle) or (
-                    driver and not person_vehicle and not event_vehicle
-                ):
-                    return None
-                selector = event_vehicle or person_vehicle or preferences["default_vehicle"]
+            valid, selector = vehicles.selector(identity)
+            if not valid:
+                return None
             # No extra reads for held selectors. Unknown identity remains possible
             # for every selected car; exact cached canonical aliases may narrow it.
             return resolved_selectors.get(selector) or (
@@ -1569,6 +1598,7 @@ def _plan_lodging_legs(
     now: datetime,
     meeting_blocks: list[DesiredBlock],
     verdicts: dict | None = None,
+    admission: RouteAdmission | None = None,
 ) -> tuple[list[DesiredBlock], list[str], list[str], list[DesiredBlock], list[HeldLeg]]:
     """Plan the getting-there legs of every flight-less trip. The I/O half.
 
@@ -1606,6 +1636,7 @@ def _plan_lodging_legs(
         verdicts=verdicts,
         contexts=context_from_blocks(trips, meeting_blocks),
         now=now,
+        admission=admission,
     )
 
     questions: list[str] = []
@@ -1827,6 +1858,26 @@ def _run_sweep() -> dict:
         dep = flight.effective_dep
         return any(abs((be - dep).total_seconds()) < 1800 for be in boarding_ends)
 
+    # --- current blocks ---
+    # The fetch MUST cover every desired airport leg. Those legs are anchored to
+    # flight times across the whole itinerary (months out), with no future bound,
+    # so a fixed +21d window left every farther leg unmatched — a fresh block each
+    # sweep, never deduped: the far-future duplicate storm. Extend time_max past
+    # the last flight so reconcile can see and drain those piles. The +21d floor
+    # keeps a sensible minimum when the itinerary is empty or entirely near-term.
+    blocks_time_max = now + timedelta(days=21)
+    latest_flight = _latest_itinerary_instant(records, tripit_flights)
+    if latest_flight is not None:
+        blocks_time_max = max(blocks_time_max, latest_flight + timedelta(days=1))
+    raw = calendar.find_events(
+        _find_events_args(
+            calendar_id="primary",
+            time_min=(now - timedelta(days=2)).isoformat(),
+            time_max=blocks_time_max.isoformat(),
+        )
+    )
+    current_blocks = [b for b in (parse_block(e) for e in _items(raw)) if b is not None]
+
     # --- meeting side: fetch calendar, mask flights by IDENTITY (R5), scan ---
     # scan() requires a non-empty home_address. If neither the config nor the
     # user_profile provided one (#162), SKIP the meeting side with a diagnostic
@@ -1867,6 +1918,12 @@ def _run_sweep() -> dict:
             if not (isinstance(e, dict) and is_flight_event(e.get("summary"), known_codes))
         ]
         busy_windows = _calendar_busy_windows(events)
+    vehicles = _EVVehicles(config.get("ev_planning"), now)
+    admission = RouteAdmission(
+        current_blocks,
+        now=now,
+        needs_live_route=vehicles.needs_live_route if busy_windows is not None else None,
+    )
     if home:
         skips = load_active_skips(now)
 
@@ -1941,6 +1998,7 @@ def _run_sweep() -> dict:
             booked=booked_trips(schedule),
             prep_arrival=prep_arrival,
             prep_unavailable=prep_unavailable,
+            admission=admission,
         )
     else:
         meeting_skipped = [
@@ -1955,6 +2013,7 @@ def _run_sweep() -> dict:
         now=now,
         window=SWEEP_WINDOW,
         busy_windows=busy_windows,
+        admission=admission,
     )
     meeting_blocks.extend(attendance_blocks)
     meeting_skipped.extend(attendance_skipped)
@@ -1977,27 +2036,8 @@ def _run_sweep() -> dict:
         now=now,
         meeting_blocks=meeting_blocks,
         verdicts=sweep_verdicts,
+        admission=admission,
     )
-
-    # --- current blocks ---
-    # The fetch MUST cover every desired airport leg. Those legs are anchored to
-    # flight times across the whole itinerary (months out), with no future bound,
-    # so a fixed +21d window left every farther leg unmatched — a fresh block each
-    # sweep, never deduped: the far-future duplicate storm. Extend time_max past
-    # the last flight so reconcile can see and drain those piles. The +21d floor
-    # keeps a sensible minimum when the itinerary is empty or entirely near-term.
-    blocks_time_max = now + timedelta(days=21)
-    latest_flight = _latest_itinerary_instant(records, tripit_flights)
-    if latest_flight is not None:
-        blocks_time_max = max(blocks_time_max, latest_flight + timedelta(days=1))
-    raw = calendar.find_events(
-        _find_events_args(
-            calendar_id="primary",
-            time_min=(now - timedelta(days=2)).isoformat(),
-            time_max=blocks_time_max.isoformat(),
-        )
-    )
-    current_blocks = [b for b in (parse_block(e) for e in _items(raw)) if b is not None]
 
     # Validate freshness against the location read, not the start of the sweep.
     live_fix = _live_location_fix(datetime.now(UTC), MAX_LIVE_ORIGIN_AGE_MINUTES)
@@ -2021,7 +2061,7 @@ def _run_sweep() -> dict:
         held=meeting_held + lodging_held,
         itinerary=itinerary,
         postarrival_meetings=postarrival_meetings,
-        adjust_drives=_ev_adjuster(config, route, route_distances, now, busy_windows),
+        adjust_drives=_ev_adjuster(config, route, route_distances, now, busy_windows, vehicles),
     )
 
     skipped = list(result.skipped) + list(meeting_skipped) + list(lodging_skipped)

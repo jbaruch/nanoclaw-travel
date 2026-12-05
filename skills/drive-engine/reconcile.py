@@ -25,7 +25,7 @@ blocks in one sweep.
 
 from __future__ import annotations
 
-from collections.abc import Set
+from collections.abc import Callable, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -173,6 +173,72 @@ _MATERIAL_UPDATE_FLOOR_SECONDS = 600
 # announced. Inside two hours the number is close to final and there is still
 # room to leave earlier.
 _MATERIAL_UPDATE_HORIZON = timedelta(hours=2)
+
+
+class RouteAdmission:
+    """Recognize an unchanged, distant Calendar plan before asking for traffic.
+
+    Only the scheduled interval of a single exact owned leg is reusable, and
+    only when its stored labels are the literal routing inputs. Airport legs
+    aren't admitted: their labels don't capture routing coordinates, and a
+    fresh duration, not the stored span, determines departure GPS imminence.
+    A reused span is not evidence for distance or reachability.
+    The caller still runs the ordinary planning and reconcile policy on it.
+    """
+
+    def __init__(
+        self,
+        current: Sequence[ParsedBlock],
+        *,
+        now: datetime,
+        needs_live_route: Callable[[str, datetime], bool] | None = None,
+    ):
+        self.now = now
+        self.needs_live_route = needs_live_route
+        self.by_key: dict[tuple[str, str], list[ParsedBlock]] = {}
+        for block in current:
+            if block.generation == GEN_UNIFIED and block.identity and block.kind:
+                self.by_key.setdefault((block.identity, block.kind), []).append(block)
+
+    def planned_span(
+        self,
+        identity: str,
+        kind: str,
+        origin: str,
+        destination: str,
+        anchor: datetime | None,
+    ) -> timedelta | None:
+        matches = self.by_key.get((identity, kind), [])
+        if len(matches) != 1:
+            return None  # don't let admission interfere with duplicate repair
+        block = matches[0]
+        start, end = block.start, block.end
+        if (
+            not block.event_id
+            or anchor is None
+            or block.anchor != anchor
+            or block.window_end is not None
+            or block.origin != origin
+            or block.destination != destination
+            or block.gps_seam
+            or start is None
+            or end is None
+            or start.tzinfo is None
+            or end.tzinfo is None
+            or not self.now + _MATERIAL_UPDATE_HORIZON < start < end
+            or parse_ev_note(block.description, origin, destination) is not None
+            or (start if kind in DEPART_AFTER_KINDS else end) != anchor
+        ):
+            return None
+        span = end - start
+        # Edited or charging-extended native intervals aren't route-only plans.
+        if span.total_seconds() != block.baseline_seconds:
+            return None
+        # If EV planning needs measured distance, route in the leg builder so
+        # ordinary timing and reachability consume the same fresh Maps result.
+        if self.needs_live_route is not None and self.needs_live_route(identity, start):
+            return None
+        return span
 
 
 def material_update_delta(

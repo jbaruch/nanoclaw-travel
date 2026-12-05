@@ -269,6 +269,101 @@ class _FakeMaps:
         )
 
 
+def _created_calendar_blocks(plan):
+    current = []
+    for entry in plan.creates:
+        block = entry.desired
+        parsed = parse_block({"id": block.kind, **build_create_args(block, calendar_id="primary")})
+        assert parsed is not None
+        current.append(parsed)
+    return current
+
+
+def test_near_airport_departure_refresh_does_not_depend_on_stored_duration():
+    flight = _tripit_flight("BNA", "JFK", "2020-07-12T18:00:00Z", "2020-07-12T21:00:00Z")
+
+    class SlowMaps(_FakeMaps):
+        def travel_time(self, origin, destination):
+            tt = super().travel_time(origin, destination)
+            if destination == "BNA airport":
+                return TravelTime(7200, 7200, 1.0, 1000, origin, destination, "google")
+            return tt
+
+    def sweep(now, current, maps, live_origin=None):
+        result = build_plan(
+            flight_records=[],
+            resolve_airport=_resolve_airport,
+            meeting_blocks=[],
+            current_blocks=current,
+            route=make_route(maps),
+            now=now,
+            home_address=HOME,
+            tripit_flights=[flight],
+            live_origin=live_origin,
+        )
+        return result.plan
+
+    first = sweep(NOW, [], _FakeMaps())
+    current = _created_calendar_blocks(first)
+    departure = next(
+        entry.desired for entry in first.creates if entry.desired.kind == "airport_departure"
+    )
+    now = departure.anchor - timedelta(hours=3)
+    assert departure.start == now + timedelta(hours=2, minutes=30)
+    gps = "36.0,-86.0"
+    maps = SlowMaps()
+    plan = sweep(now, current, maps, live_origin=gps)
+    assert maps.calls == [(HOME, "BNA airport"), (gps, "BNA airport"), ("JFK airport", HOME)]
+    assert [(entry.event_id, entry.desired.origin) for entry in plan.updates] == [
+        ("airport_departure", gps)
+    ]
+    assert plan.updates[0].desired.start == departure.anchor - timedelta(hours=2)
+    assert not plan.creates and not plan.deletes
+
+
+def test_repeat_airport_legs_route_to_new_coordinates_under_the_same_labels():
+    records = [
+        _record(1, 4, 3, "2020-07-12T09:00:00Z", "2020-07-12T11:00:00Z"),
+        _record(2, 5, 6, "2020-07-12T16:00:00Z", "2020-07-12T20:00:00Z"),
+    ]
+    airports = {4: "BNA", 3: "JFK", 5: "LGA", 6: "ORD"}
+
+    def sweep(now, current, *, coordinates):
+        def resolve(airport_id):
+            return ResolvedAirport(
+                iata=airports[airport_id],
+                flag=US,
+                delay_index="low",
+                lat=40.0 if coordinates else None,
+                lon=-70.0 - airport_id if coordinates else None,
+            )
+
+        maps = _FakeMaps()
+        result = build_plan(
+            flight_records=records,
+            resolve_airport=resolve,
+            meeting_blocks=[],
+            current_blocks=current,
+            route=make_route(maps),
+            now=now,
+            home_address=HOME,
+        )
+        return result.plan, maps.calls
+
+    first, calls = sweep(NOW, [], coordinates=False)
+    assert calls == [(HOME, "BNA airport"), ("JFK airport", "LGA airport"), ("ORD airport", HOME)]
+    current = _created_calendar_blocks(first)
+    assert {block.kind for block in current} == {
+        "airport_departure",
+        "airport_transfer",
+        "airport_arrival",
+    }
+
+    plan, calls = sweep(NOW + timedelta(minutes=30), current, coordinates=True)
+    assert calls == [(HOME, "40.0,-74.0"), ("40.0,-73.0", "40.0,-75.0"), ("40.0,-76.0", HOME)]
+    assert plan.is_noop  # Same durations and native labels, different Maps inputs.
+
+
 def test_make_route_memoizes_repeated_pair():
     """A repeated (origin, destination) pair — an airport that is both a departure
     destination and a transfer origin — routes ONCE, not per leg (#172)."""

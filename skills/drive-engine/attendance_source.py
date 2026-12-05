@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from conference_attendance import Attendance
 from itinerary import ATTENDANCE, AttendancePresence, AttendanceScope, Itinerary
 from meeting_source import DEFAULT_MAX_REASONABLE_DRIVE, MIN_MEETING_DRIVE
-from reconcile import DesiredBlock, HeldLeg
+from reconcile import DesiredBlock, HeldLeg, RouteAdmission
 
 RouteFn = Callable[[str, str], timedelta | None]
 
@@ -54,6 +54,7 @@ def attendance_desired_blocks(
     now: datetime,
     window: timedelta,
     busy_windows: Sequence[tuple[datetime, datetime]] | None = (),
+    admission: RouteAdmission | None = None,
 ) -> tuple[list[DesiredBlock], list[str], list[HeldLeg]]:
     """One pair per explicit day; released lodging deliberately has no return.
 
@@ -108,7 +109,31 @@ def attendance_desired_blocks(
                         if returning
                         else (base.address, row.venue_location)
                     )
-                    drive = route(origin, destination)
+
+                    def conflict(
+                        span: timedelta, *, at=anchor, back=returning, address=base.address
+                    ) -> str | None:
+                        depart, arrive = (at, at + span) if back else (at - span, at)
+                        base_instant = arrive if back else depart
+                        if depart < now:
+                            return "attendance commute has already begun; retain prior leg"
+                        if itinerary.base_at(base_instant).address != address:
+                            return "attendance commute crosses lodging/transport availability"
+                        assert busy_windows is not None
+                        if any(a < arrive and depart < b for a, b in busy_windows):
+                            return "attendance commute conflicts with an actual Calendar interval"
+                        return None
+
+                    prior = (
+                        admission.planned_span(identity, kind, origin, destination, anchor)
+                        if admission is not None
+                        else None
+                    )
+                    drive = (
+                        prior
+                        if prior is not None and not conflict(prior)
+                        else route(origin, destination)
+                    )
                     if (
                         drive is None
                         or drive > DEFAULT_MAX_REASONABLE_DRIVE
@@ -118,16 +143,7 @@ def attendance_desired_blocks(
                     elif drive <= MIN_MEETING_DRIVE:
                         continue
                     else:
-                        depart, arrive = (
-                            (anchor, anchor + drive) if returning else (anchor - drive, anchor)
-                        )
-                        base_instant = arrive if returning else depart
-                        if depart < now:
-                            reason = "attendance commute has already begun; retain prior leg"
-                        elif itinerary.base_at(base_instant).address != base.address:
-                            reason = "attendance commute crosses lodging/transport availability"
-                        elif any(a < arrive and depart < b for a, b in busy_windows):
-                            reason = "attendance commute conflicts with an actual Calendar interval"
+                        reason = conflict(drive)
                 if reason is not None:
                     skipped.append(reason)
                     held.append(
