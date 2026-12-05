@@ -16,8 +16,9 @@ Per-leg endpoint resolution (the routing ↔ leave-by ↔ origin interplay of §
   routed, then GPS-overlaid when imminent, then re-routed from the resolved origin.
   leave_by = arrive_by − routed drive.
 - arrival: origin = arrival airport (fixed); dest = `position_at(depart_after)`,
-  which is home once a flight has landed at a home airport (#335). The drive
-  starts at depart_after; no GPS overlay.
+  which is home once a flight has landed at a home airport (#335). If it resolves
+  to the trip locality or is unresolved, prefer the first addressable lodging
+  before check-in (#407). The drive starts at depart_after; no GPS overlay.
 
 Positions come from one `itinerary.Itinerary` per sweep, built from the TripIt
 schedule and the merged byAir ∪ TripIt flights (`itinerary_for`), so a flight
@@ -55,6 +56,7 @@ from itinerary import (  # noqa: E402
     CANCELLED,
     DIVERTED,
     TRIP_LOCATION,
+    UNRESOLVED,
     AirportStop,
     Itinerary,
     Position,
@@ -270,6 +272,8 @@ def _build_arrival(
         # The meeting source plans the drive out of this airport, if needed.
         return None, None, False
     planned = position_at(itinerary, anchor)
+    if planned.source in {TRIP_LOCATION, UNRESOLVED}:
+        planned = itinerary.addressable_lodging_in_period(anchor) or planned
     destination = planned.address
     destination_label = _dest_label(planned)
     if destination is None:

@@ -16,6 +16,8 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
 sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
@@ -129,8 +131,9 @@ def test_connection_chain_yields_only_ground_endpoints():
     assert len(result.plan.creates) == 2
 
 
-def test_round_trip_closing_arrival_returns_home_on_trip_end_day():
-    """Regression for the live BNA→San Francisco block on the return landing.
+@pytest.mark.parametrize("trip_location", ["San Francisco, CA", None])
+def test_round_trip_arrivals_use_first_lodging_and_return_home_on_trip_end_day(trip_location):
+    """The outbound arrival goes to the first hotel before check-in (#407).
 
     The Trip wrapper and last lodging remain active through the return date. The
     chain still began from home and closes at its opening airport, so its final
@@ -165,7 +168,6 @@ def test_round_trip_closing_arrival_returns_home_on_trip_end_day():
             "summary": "San Francisco",
             "start": "2020-07-12",
             "end": "2020-07-14",
-            "location": "San Francisco, CA",
         },
         {
             "type": "Flight",
@@ -187,6 +189,8 @@ def test_round_trip_closing_arrival_returns_home_on_trip_end_day():
             "end": "2020-07-14T22:00:00Z",
         },
     ]
+    if trip_location is not None:
+        schedule[0]["location"] = trip_location
     result = build_reconcile_plan(
         flights=chain,
         airport_info=_us_info("BNA", "SFO"),
@@ -202,9 +206,10 @@ def test_round_trip_closing_arrival_returns_home_on_trip_end_day():
         create.desired for create in result.plan.creates if create.desired.kind == "airport_arrival"
     ]
     assert [arrival.destination for arrival in arrivals] == [
-        "San Francisco, CA",
+        "1 Market St, San Francisco, CA",
         HOME,
     ]
+    assert arrivals[0].summary == "Drive: SFO → 1 Market St, San Francisco, CA"
     assert arrivals[-1].summary == "Drive: BNA → home"
 
     stale = ParsedBlock(
@@ -230,6 +235,54 @@ def test_round_trip_closing_arrival_returns_home_on_trip_end_day():
     assert len(repair.plan.updates) == 1
     assert repair.plan.updates[0].event_id == "bad-return"
     assert repair.plan.updates[0].desired.destination == HOME
+
+
+def test_home_airport_return_ignores_upcoming_airport_hotel_for_next_trip():
+    flights = [
+        flight("BNA", "SFO", _dt(9), _dt(14), fid=1, trip_id=101),
+        flight("SFO", "BNA", _dt(14, day=14), _dt(18, day=14), fid=2, trip_id=101),
+        flight("BNA", "JFK", _dt(9, day=15), _dt(12, day=15), fid=3, trip_id=202),
+    ]
+    schedule = [
+        {
+            "type": "Trip",
+            "summary": "San Francisco",
+            "start": "2020-07-12",
+            "end": "2020-07-14",
+            "location": "San Francisco, CA",
+        },
+        {
+            "type": "Trip",
+            "summary": "New York",
+            "start": "2020-07-14",
+            "end": "2020-07-16",
+            "location": "New York, NY",
+        },
+        {
+            "type": "Lodging",
+            "summary": "Nashville airport hotel",
+            "start": "2020-07-14T22:00:00Z",
+            "end": "2020-07-15T07:00:00Z",
+            "location": "1 Airport Way, Nashville, TN",
+        },
+    ]
+
+    result = build_reconcile_plan(
+        flights=flights,
+        airport_info=_us_info("BNA", "SFO", "JFK"),
+        current_blocks=[],
+        route=const_route(30),
+        schedule=schedule,
+        home_address=HOME,
+        home_airports=frozenset({"BNA"}),
+        now=NOW,
+    )
+
+    assert [
+        (block.summary, block.destination)
+        for create in result.plan.creates
+        if (block := create.desired).kind == "airport_arrival" and block.origin == "BNA airport"
+    ] == [("Drive: BNA → home", HOME)]
 
 
 def test_shared_alias_preserves_long_stay_ground_legs_without_lodging():

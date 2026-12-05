@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.28 — 2026-12-05
+
+- Route early airport arrivals to the first lodging (#410)
+
+## 0.3.27 — 2026-12-05
+
 ### Flight Assist
 
 - Reduce redundant early Maps checks without changing flight polling or using stored estimates to send notices. The owner migrates flight records and the active-flight index from v8 to v9 on read, preserving existing snapshots and notice markers.
