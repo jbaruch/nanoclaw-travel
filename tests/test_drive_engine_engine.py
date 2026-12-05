@@ -233,6 +233,54 @@ def test_round_trip_arrivals_use_first_lodging_and_return_home_on_trip_end_day()
     assert repair.plan.updates[0].desired.destination == HOME
 
 
+def test_home_airport_return_ignores_upcoming_airport_hotel_for_next_trip():
+    flights = [
+        flight("BNA", "SFO", _dt(9), _dt(14), fid=1, trip_id=101),
+        flight("SFO", "BNA", _dt(14, day=14), _dt(18, day=14), fid=2, trip_id=101),
+        flight("BNA", "JFK", _dt(9, day=15), _dt(12, day=15), fid=3, trip_id=202),
+    ]
+    schedule = [
+        {
+            "type": "Trip",
+            "summary": "San Francisco",
+            "start": "2020-07-12",
+            "end": "2020-07-14",
+            "location": "San Francisco, CA",
+        },
+        {
+            "type": "Trip",
+            "summary": "New York",
+            "start": "2020-07-14",
+            "end": "2020-07-16",
+            "location": "New York, NY",
+        },
+        {
+            "type": "Lodging",
+            "summary": "Nashville airport hotel",
+            "start": "2020-07-14T22:00:00Z",
+            "end": "2020-07-15T07:00:00Z",
+            "location": "1 Airport Way, Nashville, TN",
+        },
+    ]
+
+    result = build_reconcile_plan(
+        flights=flights,
+        airport_info=_us_info("BNA", "SFO", "JFK"),
+        current_blocks=[],
+        route=const_route(30),
+        schedule=schedule,
+        home_address=HOME,
+        home_airports=frozenset({"BNA"}),
+        now=NOW,
+    )
+
+    assert [
+        (block.summary, block.destination)
+        for create in result.plan.creates
+        if (block := create.desired).kind == "airport_arrival" and block.origin == "BNA airport"
+    ] == [("Drive: BNA → home", HOME)]
+
+
 def test_shared_alias_preserves_long_stay_ground_legs_without_lodging():
     """Live Oslo follow-up: the landing at BNA brings him home, and the
     multi-day stay never reads as an airside connection."""
