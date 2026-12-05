@@ -20,12 +20,15 @@ The cadence ladder (per `state-schema.md`'s `last_polled_at`
 discipline):
 
     scheduled, T > 6h:                    30 min
-    scheduled, 2h < T ≤ 6h:               10 min
+    scheduled, T ≤ 6h:                    10 min
     check_in_open / boarding:             2 min
     departed / en_route, T-arr > 30 min:  5 min
     en_route, T-arr ≤ 30 min:             2 min  (catch carousel reveal)
     landed (until acknowledged):          5 min
     cancelled / diverted:                 60 min (visibility only)
+
+For `scheduled`, T is time to the last observed byAir departure, falling back
+to the booked departure when the snapshot has no parseable departure.
 
 The script is the OUTER PROCESS BOUNDARY of the scheduled-task
 contract — the scheduler reads non-zero exit OR malformed stdout as
@@ -107,7 +110,7 @@ from wake_rules import (  # noqa: E402
 
 # Cadence ladder (minutes). Keyed by `computed_status`; the
 # scheduled / en_route bins split further on time-to-departure or
-# time-to-arrival inside `_minutes_until_next_poll`.
+# time-to-arrival inside `_interval_for`.
 _BASE_CADENCE_MINUTES = {
     "scheduled": 30,
     "check_in_open": 2,
@@ -1305,12 +1308,7 @@ def _process_flight(
         dep_lat=dep_lat,
         dep_lon=dep_lon,
     )
-    prev_polled_at, prior_interval_minutes = _prior_poll_cadence(
-        prior_state,
-        now_utc,
-        _parse_iso8601(scheduled_dep_time) if isinstance(scheduled_dep_time, str) else None,
-        _parse_iso8601(scheduled_arr_time) if isinstance(scheduled_arr_time, str) else None,
-    )
+    prev_polled_at, prior_interval_minutes = _prior_poll_cadence(prior_state, now_utc)
     traffic_recheck = None
     if (
         leave_by_dep is not None
@@ -1408,25 +1406,21 @@ def _due_for_poll(prior_state: dict | None, now_utc: datetime) -> bool:
     if last_polled is None:
         return True
     snapshot = prior_state.get("last_snapshot") or {}
-    status = snapshot.get("computed_status", "scheduled")
-    scheduled_arr = _parse_iso8601(prior_state.get("scheduled_arr_time"))
-    interval_minutes = _interval_for(status, now_utc, scheduled_dep, scheduled_arr)
+    interval_minutes = _interval_for(prior_state, snapshot, now_utc)
     return now_utc - last_polled >= timedelta(minutes=interval_minutes)
 
 
 def _prior_poll_cadence(
     prior_state: dict | None,
     now_utc: datetime,
-    scheduled_dep: datetime | None,
-    scheduled_arr: datetime | None,
 ) -> tuple[datetime | None, int]:
     """The last successful poll and the cadence that spaced the next one (#349).
 
     `check_time_to_leave` treats the first actual poll at or after `leave_by`
     as the timely notice. Which poll that is comes from the PRIOR state, the
-    same snapshot `_due_for_poll` read to schedule this one: the status the new
-    snapshot reports can tighten or loosen the cadence on the very poll that
-    crosses `leave_by`, and must not move the window.
+    same snapshot `_due_for_poll` read to schedule this one: the new snapshot's
+    status or departure can tighten or loosen the cadence on the very poll
+    that crosses `leave_by`, and must not move the window.
 
     `(None, 0)` when nothing has polled successfully yet: a state seeded by
     sync_tripit carries `last_polled_at` but no snapshot, so the snapshot is the
@@ -1444,27 +1438,22 @@ def _prior_poll_cadence(
         return None, 0
     if not positively_pre_departure(snapshot):
         return polled_at, 0
-    return polled_at, _interval_for(
-        snapshot["computed_status"], now_utc, scheduled_dep, scheduled_arr
-    )
+    return polled_at, _interval_for(prior_state, snapshot, now_utc)
 
 
-def _interval_for(
-    status: str,
-    now_utc: datetime,
-    scheduled_dep: datetime | None,
-    scheduled_arr: datetime | None,
-) -> int:
-    """Return the cadence interval (minutes) for a given (status, time)."""
+def _interval_for(prior_state: dict, snapshot: dict, now_utc: datetime) -> int:
+    """Return the cadence interval (minutes) from the last successful snapshot."""
+    status = snapshot.get("computed_status", "scheduled")
     base = _BASE_CADENCE_MINUTES.get(status, 30)
-    if status == "scheduled" and scheduled_dep is not None:
-        time_to_dep = scheduled_dep - now_utc
-        if time_to_dep <= timedelta(hours=6):
+    if status == "scheduled":
+        live_dep_time = snapshot.get("dep_time")
+        live_dep = _parse_iso8601(live_dep_time) if isinstance(live_dep_time, str) else None
+        departure = live_dep or _parse_iso8601(prior_state.get("scheduled_dep_time"))
+        if departure is not None and departure - now_utc <= timedelta(hours=6):
             return 10  # tightened to 10 min as departure approaches
-        return 30
-    if status in ("en_route", "departed") and scheduled_arr is not None:
-        time_to_arr = scheduled_arr - now_utc
-        if time_to_arr <= timedelta(minutes=30):
+    if status in ("en_route", "departed"):
+        arrival = _parse_iso8601(prior_state.get("scheduled_arr_time"))
+        if arrival is not None and arrival - now_utc <= timedelta(minutes=30):
             return 2  # catch carousel reveal
     return base
 

@@ -8,8 +8,8 @@ directory via the `FLIGHT_ASSIST_STATE_DIR` environment variable.
 Files written (all JSON with their own top-level schema_version):
 
     config.json                       — schema 9, home/venue/EV preferences
-    active-flights.json               — schema 8, currently-tracked flight_ids
-    flight-<flight_id>.json           — schema 8, per-flight state record
+    active-flights.json               — schema 9, currently-tracked flight_ids
+    flight-<flight_id>.json           — schema 9, per-flight state record
 
     sync-health.json                  — consecutive sync failures, byAir
                                         and internal (own `schema_version: 1`,

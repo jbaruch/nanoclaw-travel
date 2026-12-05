@@ -3331,6 +3331,57 @@ def test_earlier_effective_departure_opens_maps_window_before_booked_departure(
             )
 
 
+@pytest.mark.parametrize("poll_fails", [False, True], ids=["on-cadence", "late-recovery"])
+def test_earlier_effective_departure_tightens_scheduled_poll_cadence(
+    state_root: Path, monkeypatch, poll_fails
+):
+    first = datetime(2026, 5, 18, 8, 0, tzinfo=UTC)
+    live_departure = first + timedelta(hours=1)
+    leave_by = first + timedelta(minutes=15)
+    _seed_leave_by_flight(last_polled_at=(first - timedelta(minutes=30)).isoformat())
+    maps = MagicMock(wraps=_FixedTravelMaps(30 * 60))
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+
+    def poll(now, **kwargs):
+        return [item["event"] for item in precheck._run_cycle(now_utc=now, **kwargs)]
+
+    with patch("precheck.ByAirClient.from_env") as client:
+        get_flight = client.return_value.get_flight
+        get_flight.return_value = _bna_flight(dep_time=live_departure.isoformat())
+        events = precheck._run_cycle(now_utc=first)
+        assert [item["event"]["reason"] for item in events] == ["delay"]
+        # Confirm the departure change so the delivery retry cannot force an early poll.
+        assert precheck._deliver(events, now_utc=first, time_left=lambda: 75, send=MagicMock()) == {
+            "sent": 1,
+            "send_failed": [],
+        }
+        maps.travel_time.assert_called_once()
+        first_observation = must(read_flight_state(12345))
+        assert poll(first + timedelta(minutes=8)) == []
+        assert get_flight.call_count == 1
+
+        if poll_fails:
+            get_flight.side_effect = urllib.error.URLError("synthetic byAir failure")
+        failures: set[int] = set()
+        assert poll(first + timedelta(minutes=10), poll_failures=failures) == []
+        assert get_flight.call_count == 2  # polls before leave-by despite the 17:00 booking
+
+        if poll_fails:
+            assert failures == {12345}
+            assert read_flight_state(12345) == first_observation
+            get_flight.side_effect = None
+            # Recovery is due, but outside 10 minutes plus one scheduler tick.
+            # Without away GPS, it must not be treated as a timely notice.
+            assert poll(leave_by + timedelta(minutes=1)) == []
+        else:
+            assert maps.travel_time.call_count == 2
+            (notice,) = poll(first + timedelta(minutes=20))
+            assert notice["reason"] == "time_to_leave"
+            assert notice["leave_by"] == leave_by.isoformat()
+            assert notice["missed"] is False
+        assert get_flight.call_count == 3
+
+
 def test_actual_delay_moves_leave_warning_and_pending_retry_does_not_query_maps(
     state_root: Path, monkeypatch
 ):
