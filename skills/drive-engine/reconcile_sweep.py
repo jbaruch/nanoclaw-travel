@@ -816,11 +816,12 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
                 unavailable_keys.add((block.identity, block.kind))
 
         def distance(block):
+            if block.route_key is not None:
+                # Use only the route that supplied the airport block's duration.
+                # A missing measurement must not trigger a label-based reroute.
+                return distances.get(block.route_key)
             key = (block.origin, block.destination)
             if key not in distances:
-                # Airport builders route by coordinates but display a native
-                # airport label. Resolve that exact displayed route normally;
-                # the existing primary-only text-airport guard still applies.
                 route(*key)
             return distances.get(key)
 

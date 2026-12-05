@@ -12,6 +12,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -32,7 +33,7 @@ from postarrival import (  # noqa: E402
     postarrival_meetings_from,
 )
 from reconcile import DesiredBlock, HeldLeg  # noqa: E402
-from reconcile_sweep import meeting_anchor  # noqa: E402
+from reconcile_sweep import _ev_adjuster, meeting_anchor  # noqa: E402
 from scan import scan  # noqa: E402
 
 UTC = UTC
@@ -229,8 +230,20 @@ def _block(identity, kind, *, start, origin, destination):
 # --- case 1: exact issue shape ------------------------------------------------
 
 
-def test_ongoing_reachable_meeting_replaces_airport_to_lodging():
-    result = _plan()
+@pytest.mark.parametrize("coordinates", [False, True])
+def test_ongoing_reachable_meeting_replaces_airport_to_lodging(coordinates):
+    airport_info = _info("BNA", "DEN")
+    airport_point = "DEN airport"
+    if coordinates:
+        airport_info["DEN"] = replace(airport_info["DEN"], lat=39.86, lon=-104.67)
+        airport_point = "39.86,-104.67"
+
+    def route(origin, destination):
+        if (origin, destination) == (airport_point, VENUE):
+            return AIRPORT_DRIVE
+        return ISSUE_ROUTE(origin, destination)
+
+    result = _plan(airport_info=airport_info, route=route)
     created = _created(result)
     assert all(not (GUARD <= b.start < READY) for b in created)
     arrival = next(b for b in created if b.kind == "airport_arrival")
@@ -238,6 +251,7 @@ def test_ongoing_reachable_meeting_replaces_airport_to_lodging():
     assert arrival.start == READY
     assert arrival.origin == "DEN airport"
     assert arrival.destination == VENUE
+    assert arrival.route_key == (airport_point, VENUE)
     assert arrival.end == READY + AIRPORT_DRIVE
     assert not any(b.kind == "meeting_outbound" for b in created)
     assert not any(b.destination == HOTEL and b.kind == "airport_arrival" for b in created)
@@ -246,6 +260,36 @@ def test_ongoing_reachable_meeting_replaces_airport_to_lodging():
     assert ret.origin == VENUE
     assert ret.destination == HOTEL
     assert CITY not in (arrival.origin, arrival.destination, ret.origin, ret.destination)
+
+
+def test_rewritten_arrival_does_not_use_lodging_distance_for_ev_planning(monkeypatch):
+    import tesla_planning
+
+    airport_point = "39.86,-104.67"
+    airport_info = _info("BNA", "DEN")
+    airport_info["DEN"] = replace(airport_info["DEN"], lat=39.86, lon=-104.67)
+    # The other legs have distances, but the only arrival distance is for the hotel.
+    distances = {
+        (HOME, "BNA airport"): 30,
+        (airport_point, HOTEL): 260,
+        (VENUE, HOTEL): 24,
+    }
+    provider = Mock()
+    provider.vehicle.return_value = "Car"
+    provider.navigation.return_value = []
+    provider.estimate.return_value = None
+    monkeypatch.setattr(tesla_planning, "TeslaPlanning", Mock(return_value=provider))
+    ev_route = Mock(side_effect=AssertionError("EV planning must not reroute by label"))
+
+    result = _plan(
+        airport_info=airport_info,
+        adjust_drives=_ev_adjuster({}, ev_route, distances, NOW),
+    )
+
+    arrival = next(b for b in _created(result) if b.kind == "airport_arrival")
+    assert arrival.destination == VENUE
+    assert arrival.charging_note is None
+    provider.estimate.assert_not_called()
 
 
 # --- case 2: reachability boundary -------------------------------------------

@@ -15,6 +15,7 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
@@ -34,6 +35,7 @@ from reconcile import Create, Delete, DesiredBlock, ReconcilePlan  # noqa: E402
 from reconcile_sweep import (  # noqa: E402
     AirportUnresolved,
     ResolvedAirport,
+    _ev_adjuster,
     _latest_itinerary_instant,
     _make_airport_resolver,
     _near_term_departure_airport_ids,
@@ -365,6 +367,93 @@ def test_repeat_airport_legs_route_to_new_coordinates_under_the_same_labels():
     plan, calls = sweep(NOW + timedelta(minutes=30), current, coordinates=True)
     assert calls == [(HOME, "40.0,-74.0"), ("40.0,-73.0", "40.0,-75.0"), ("40.0,-76.0", HOME)]
     assert plan.is_noop  # Same durations and native labels, different Maps inputs.
+
+
+@pytest.mark.parametrize("transfer_meters", [260_000, -1])
+def test_airport_ev_reuses_directional_matrix_distances(monkeypatch, transfer_meters):
+    import maps_client
+    import tesla_planning
+    from ev_charging import EnergySample
+
+    records = [
+        _record(1, 4, 3, "2020-07-12T09:00:00Z", "2020-07-12T11:00:00Z"),
+        _record(2, 5, 6, "2020-07-12T16:00:00Z", "2020-07-12T20:00:00Z"),
+    ]
+    airports = {4: "BNA", 3: "JFK", 5: "LGA", 6: "ORD"}
+    pairs = {
+        (HOME, "40.0,-74.0"): 60_000,
+        ("40.0,-73.0", "40.0,-75.0"): transfer_meters,
+        ("40.0,-76.0", HOME): 160_000,
+    }
+    calls = []
+    forecasts = []
+
+    def matrix(url, _timeout):
+        parsed = urlsplit(url)
+        assert parsed.path == "/maps/api/distancematrix/json"
+        query = parse_qs(parsed.query)
+        key = (query["origins"][0], query["destinations"][0])
+        calls.append(key)
+        element = {
+            "status": "OK",
+            "duration": {"value": 1800},
+            "distance": {"value": pairs.get(key, 1000)},
+        }
+        return {
+            "status": "OK",
+            "rows": [{"elements": [element]}],
+        }
+
+    class Provider:
+        def __init__(self, **_kwargs):
+            pass
+
+        def vehicle(self, _selector):
+            return "Car"
+
+        def estimate(self, vehicle, distance, _departure):
+            forecasts.append(distance)
+            return EnergySample(vehicle, 75, 0.2, NOW, 90)
+
+        def navigation(self):
+            return []
+
+        def unavailable(self):
+            pass
+
+    monkeypatch.setattr(maps_client, "_get_json", matrix)
+    monkeypatch.setattr(tesla_planning, "TeslaPlanning", Provider)
+    maps = maps_client.MapsClient("synthetic")
+    distances = {}
+    route = make_route(maps, distances=distances)
+    result = build_plan(
+        flight_records=records,
+        resolve_airport=lambda airport_id: ResolvedAirport(
+            iata=airports[airport_id], lat=40.0, lon=-70.0 - airport_id
+        ),
+        meeting_blocks=[],
+        current_blocks=[],
+        route=route,
+        now=NOW,
+        home_address=HOME,
+        adjust_drives=_ev_adjuster({}, route, distances, NOW),
+    )
+    assert calls == list(pairs)
+    assert maps.distance_matrix_attempts == 3
+    blocks = {entry.desired.kind: entry.desired for entry in result.plan.creates}
+    assert {kind: (b.origin, b.destination) for kind, b in blocks.items()} == {
+        "airport_departure": (HOME, "BNA airport"),
+        "airport_transfer": ("JFK airport", "LGA airport"),
+        "airport_arrival": ("ORD airport", HOME),
+    }
+    assert {b.route_key for b in blocks.values()} == set(pairs)
+    assert all(b.baseline_seconds == 1800 for b in blocks.values())
+    if transfer_meters > 0:
+        assert forecasts == [60]
+        assert blocks["airport_transfer"].charging_note is not None
+    else:
+        assert not forecasts
+        assert all(b.charging_note is None for b in blocks.values())
 
 
 def test_make_route_memoizes_repeated_pair():
