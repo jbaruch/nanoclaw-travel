@@ -1788,7 +1788,8 @@ def _run_sweep() -> dict:
     schedule = load_travel_schedule()
     home_airports = read_home_airports()
 
-    maps = _SweepMaps(MapsClient.from_env(timeout=_SWEEP_MAPS_TIMEOUT_SECONDS))
+    raw_maps = MapsClient.from_env(timeout=_SWEEP_MAPS_TIMEOUT_SECONDS)
+    maps = _SweepMaps(raw_maps)
     # One memoizing route closure for the whole sweep — meeting legs and airport
     # legs share it, so a repeated (origin, destination) pair costs one provider
     # round trip, not one per leg. Bounded by the maps client's per-call timeout,
@@ -2104,6 +2105,7 @@ def _run_sweep() -> dict:
         now=now,
     )
     payload["data"]["origin_sources"] = list(result.origin_sources)
+    payload["data"]["distance_matrix_attempts"] = raw_maps.distance_matrix_attempts
     return payload
 
 

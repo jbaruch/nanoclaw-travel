@@ -676,7 +676,7 @@ def test_main_emits_error_payload_on_unexpected_exception(monkeypatch, capsys):
     rc = reconcile_sweep.main()
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["wake_agent"] is False and out["data"]["error"] == "kaboom"
+    assert out == {"wake_agent": False, "data": {"error": "kaboom"}}
 
 
 def test_main_prints_run_sweep_payload_on_success(monkeypatch, capsys):

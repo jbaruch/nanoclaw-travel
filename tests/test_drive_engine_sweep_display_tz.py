@@ -15,9 +15,12 @@ the day the suite runs.
 
 from __future__ import annotations
 
+import json
 import sys
+import urllib.request
 from collections import Counter
 from datetime import UTC, datetime, timedelta, tzinfo
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Self
@@ -87,6 +90,8 @@ def _stub_live_clients(monkeypatch, reader, state_dir: Path) -> dict:
     monkeypatch.setattr(skip_state, "load_active_skips", lambda _now: {})
 
     class Maps:
+        distance_matrix_attempts = 0
+
         def geocode(self, _place):
             raise maps_client.MapsError("ZERO_RESULTS", "Synthetic unknown place")
 
@@ -142,7 +147,10 @@ def test_sweep_passes_the_operator_zone_to_the_meeting_planner(monkeypatch, tmp_
         tz="America/Chicago", local_now="2026-09-11T08:00:00-05:00", local_date="2026-09-11"
     )
     captured = _stub_live_clients(monkeypatch, lambda: zone, tmp_path)
-    assert reconcile_sweep._run_sweep() == {"wake_agent": False, "data": {"origin_sources": []}}
+    assert reconcile_sweep._run_sweep() == {
+        "wake_agent": False,
+        "data": {"origin_sources": [], "distance_matrix_attempts": 0},
+    }
     assert captured["display_tz"] == "America/Chicago"
     # The frozen clock is the one the sweep used for its calendar window.
     assert captured["window_start"] == datetime(2026, 9, 11, 13, 0, tzinfo=UTC)
@@ -150,7 +158,10 @@ def test_sweep_passes_the_operator_zone_to_the_meeting_planner(monkeypatch, tmp_
 
 def test_sweep_passes_none_when_the_reader_has_no_zone(monkeypatch, tmp_path):
     captured = _stub_live_clients(monkeypatch, lambda: None, tmp_path)
-    assert reconcile_sweep._run_sweep() == {"wake_agent": False, "data": {"origin_sources": []}}
+    assert reconcile_sweep._run_sweep() == {
+        "wake_agent": False,
+        "data": {"origin_sources": [], "distance_matrix_attempts": 0},
+    }
     assert captured["display_tz"] is None
 
 
@@ -259,15 +270,21 @@ def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch,
     calls = []
     plans = []
 
-    def travel_time(origin, dest):
+    def urlopen(request, *, timeout):
+        url = urlsplit(request.full_url)
+        assert url.path == "/maps/api/distancematrix/json"
+        query = parse_qs(url.query)
+        origin, dest = query["origins"][0], query["destinations"][0]
         calls.append((origin, dest))
-        return maps_client.TravelTime(1800, 1800, 1.0, 1000, origin, dest, "google")
+        element = {"status": "OK", "duration": {"value": 1800}, "distance": {"value": 1000}}
+        return BytesIO(json.dumps({"status": "OK", "rows": [{"elements": [element]}]}).encode())
 
     monkeypatch.setattr(
         maps_client.MapsClient,
         "from_env",
-        classmethod(lambda cls, **_: SimpleNamespace(travel_time=travel_time)),
+        classmethod(lambda cls, **kwargs: maps_client.MapsClient("synthetic-key", **kwargs)),
     )
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     monkeypatch.setattr(_EmptyFetcher, "fetch_window", lambda self, **_: events)
     monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
     monkeypatch.setattr(
@@ -276,7 +293,7 @@ def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch,
         lambda plan, *_args, **_kwargs: plans.append(plan) or {"data": {}},
     )
 
-    reconcile_sweep._run_sweep()
+    assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 2
     home = "12 Example St"
     assert calls == [(home, "First venue"), ("First venue", home)]
     assert len(plans[-1].creates) == 2
@@ -292,12 +309,12 @@ def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch,
 
     monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
     calls.clear()
-    reconcile_sweep._run_sweep()
+    assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 0
     assert calls == []
     assert plans[-1].is_noop
 
     events[:] = [meeting("one", "Moved venue", 48), meeting("two", "New venue", 72)]
-    reconcile_sweep._run_sweep()
+    assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 4
     assert calls == [
         (home, "Moved venue"),
         ("Moved venue", home),
@@ -309,7 +326,7 @@ def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch,
 
     calls.clear()
     events.clear()
-    reconcile_sweep._run_sweep()
+    assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 0
     assert calls == []
     assert {item.event_id for item in plans[-1].deletes} == {"meeting_outbound", "meeting_return"}
 
@@ -678,6 +695,8 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
     duration = 10800 if charging else 1800
 
     class Maps:
+        distance_matrix_attempts = 0
+
         def travel_time(self, origin, destination):
             routes.append((origin, destination))
             return TravelTime(duration, None, 1, distance_meters, origin, destination, "google")
@@ -998,6 +1017,8 @@ def test_attendance_v2_full_sweep_commute_outside_and_late_airport(monkeypatch, 
         events[0]["location"] = "Room 52A"
 
         class CampusMaps:
+            distance_matrix_attempts = 0
+
             def travel_time(self, origin, destination):
                 meters = {"Room 52A": 200, "300 Outside Street": 2200}[destination]
                 return maps_client.TravelTime(60, 60, 1.0, meters, origin, destination, "google")

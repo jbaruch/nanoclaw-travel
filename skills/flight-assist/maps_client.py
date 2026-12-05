@@ -273,6 +273,7 @@ class MapsClient:
         self._api_key = api_key
         self._timeout = timeout
         self._tomtom = tomtom
+        self.distance_matrix_attempts = 0
 
     @classmethod
     def from_env(
@@ -336,7 +337,10 @@ class MapsClient:
         Uses `departure_time=now` + `traffic_model=best_guess` so the
         response includes a current-traffic estimate.
         """
-        payload = _get_json(self._build_url(origin, destination), self._timeout)
+        url = self._build_url(origin, destination)
+        # Count dispatches, including failures, before any TomTom fallback.
+        self.distance_matrix_attempts += 1
+        payload = _get_json(url, self._timeout)
         return self._parse(payload)
 
     def _build_url(self, origin: str, destination: str) -> str:
