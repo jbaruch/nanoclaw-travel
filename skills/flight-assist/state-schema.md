@@ -83,7 +83,7 @@ Owner reader/writer contract:
 - All owner entry points, including migration, set-home and calendar reconciliation, atomically replace state through an exclusive same-directory temporary file with mode `0600` established before writing private bytes. Replacement failure preserves the previous file and cleans only that temporary file.
 - Config 7→8 migration preserves all prior fields and makes no mapping/measurement claim. Main root-version rules and all existing flight gates remain; shared optional input does not interrupt flight polling.
 
-Config 8→9 is an additive owner migration preserving every prior field. Only `config.json` now uses `CONFIG_SCHEMA_VERSION`; active-flight and per-flight records remain at `STATE_SCHEMA_VERSION` 8. The same owner read/write APIs serve every config consumer. Install the updated co-shipped readers and retire old active agents before the first config-9 write; an old owner refuses version 9 rather than downgrading it. Unsupported future config versions retain the strict refusal behavior. No new file or config writer is introduced.
+Config 8→9 is an additive owner migration preserving every prior field. Only `config.json` uses `CONFIG_SCHEMA_VERSION`; active-flight and per-flight records use `STATE_SCHEMA_VERSION`. The same owner read/write APIs serve every config consumer. Install the updated co-shipped readers and retire old active agents before the first config-9 write; an old owner refuses version 9 rather than downgrading it. Unsupported future config versions retain the strict refusal behavior. No new file or config writer is introduced.
 
 ### `active-flights.json`
 
@@ -91,14 +91,14 @@ Index of currently-tracked flight IDs. Refreshed daily by the sync-tripit script
 
 ```json
 {
-  "schema_version": 8,
+  "schema_version": 9,
   "flight_ids": [12345, 67890, 11111]
 }
 ```
 
 Fields:
 
-- `schema_version` (int, required) — currently `8`
+- `schema_version` (int, required) — currently `9`
 - `flight_ids` (list of int, required) — every flight the precheck should poll
 
 ### `sync-health.json` — sync failure counters (#326)
@@ -180,7 +180,7 @@ Per-flight state record. One file per tracked flight.
 
 ```json
 {
-  "schema_version": 8,
+  "schema_version": 9,
   "flight_id": 12345,
   "code": "AA2414",
   "ownership": "mine",
@@ -247,7 +247,7 @@ Per-flight state record. One file per tracked flight.
 
 Top-level fields:
 
-- `schema_version` (int, required) — `8`
+- `schema_version` (int, required) — `9`
 - `flight_id` (int, required) — byAir's flight identifier
 - `code` (string, required) — the **marketing** flight designator like `"AA2414"` / `"DL4908"` — what the operator booked and recognizes. Seeded by `sync_tripit` from byAir `list_trips` (whose top-level `code` is the marketing designator) and preserved across polls: the precheck poll uses byAir `get_flight`, whose top-level `code` is the **operating** designator for a codeshare (e.g. `9E4908`, Endeavor operating DL4908), so the poll never overwrites this field. `sync_tripit` also refreshes it from `list_trips` on every retained flight each daily run, healing records a pre-fix poll may have poisoned with the operating designator (#159 Bug 1)
 - `ownership` (string, required) — `"mine"` or `"friend"`
@@ -256,6 +256,9 @@ Top-level fields:
 - `dep_airport_id`, `arr_airport_id` (int, required) — byAir airport IDs
 - `last_polled_at` (RFC 3339 UTC, required) — wall-clock time of the last byAir fetch; cadence-gating consults this
 - `last_snapshot` (object, optional) — the slim ~1KB operational slice from byAir; `null` on the first run before the precheck has fetched anything
+- `traffic_recheck` (object, optional) — precheck-owned admission metadata for early Maps checks. Contains only `signature` (digest of the current origin, destination, airport identity and flight timing inputs) and `not_before` (RFC 3339 timestamp). A successful early estimate may defer another unchanged query for up to 30 minutes, ending at least 30 minutes before its projected leave-by. Missing or unusable metadata, changed inputs, or a failed query do not defer the next eligible poll. No Maps response or duration is stored here, and leave-by decisions still use a fresh estimate.
+
+Precheck uses byAir’s live departure for leave-by decisions when it parses, otherwise the booked departure. It stops Maps queries at that effective departure. A pending leave-by notice for the same effective departure can be retried from the delivery store without another traffic estimate, subject to the flight and airport-presence checks.
 - `phase_markers` (object, required) — once-per-flight consumed gates; new notification flags advance only from acknowledged successful sends, while true legacy flags remain consumed
 - `last_wake_at` (RFC 3339 UTC, optional) — when the agent was last woken for this flight
 - `last_wake_reason` (string, optional) — the most recent wake reason for debug
@@ -308,7 +311,7 @@ Every `write_*` helper uses write-to-tmp + `os.replace` in the same directory so
 
 ## Migration Policy
 
-Today `STATE_SCHEMA_VERSION` is `8`; config alone selects `CONFIG_SCHEMA_VERSION` `9`.
+Today `STATE_SCHEMA_VERSION` and `CONFIG_SCHEMA_VERSION` are both `9` and evolve independently.
 
 `state.py`'s owner-side read helpers (`read_config`, `read_active_flights`, `read_flight_state`) enforce these rules against their selected version on `schema_version`:
 
@@ -348,6 +351,10 @@ Per-flight state: `last_snapshot` gains the resolved airport slice (`dep_airport
 ### v7 → v8
 
 Config gains optional `ev_planning` owned by `ev_preferences.py`; its complete nested schema-1 shape and preservation contract are defined under `config.json` above. Old config, active-flight index and per-flight fields are preserved; absence adds no mapping, estimate or vehicle authority. All owner readers/writers co-ship. The shared config reader carries EV input without interpreting it; drive-engine and its preference intake validate it strictly. An invalid/future nested preference does not interrupt flight-alert polling or get silently downgraded.
+
+### v8 → v9
+
+Per-flight records gain optional `traffic_recheck` metadata. The owner bumps the version on first read without backfilling it, so the first eligible poll still queries Maps. The active-flight index changes version only. Config’s independent 8→9 migration adds the optional venue-radius setting described above.
 
 ## Bump Procedure
 
@@ -437,4 +444,4 @@ The precheck renders each due notice from its template (`notices.py`), sends it 
 
 The store takes the stateful-artifacts gate-store exception. Unknown versions, malformed records and unreadable files refuse with a repair diagnostic; they never become an empty store. Version 3 is the only accepted version; versions 1 and 2 were migrated in production before this reader shipped. Missing state is first-run state. The precheck is the only reader and writer.
 
-The existing per-flight schema is version 8 with the same fields and gate values. Existing true flags remain consumed legacy attempts; the change creates no synthetic receipts and replays no historical alerts. New flags advance only from confirmed entries in the new store. The flags alone remain insufficient evidence that an old notification was delivered.
+The notice store was introduced without changing the then-current per-flight schema (v8) or its gate values. The current per-flight schema is v9. Existing true flags remain consumed legacy attempts; the notice store creates no synthetic receipts and replays no historical alerts. New flags advance only from confirmed entries in the store. The flags alone remain insufficient evidence that an old notification was delivered.

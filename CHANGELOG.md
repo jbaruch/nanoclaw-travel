@@ -1,5 +1,10 @@
 # Changelog
 
+### Flight Assist
+
+- Reduce redundant early Maps checks without changing flight polling or using stored estimates to send notices. The owner migrates flight records and the active-flight index from v8 to v9 on read, preserving existing snapshots and notice markers.
+- Schedule Maps checks and leave-by warnings using the effective departure, including earlier or delayed departures. Stop checks at departure even if check-in still appears open, and retry unchanged pending warnings without another Maps check.
+
 ## 0.3.26 — 2026-12-05
 
 - Point Flight Assist OneCLI diagnostic at the host (#411)
