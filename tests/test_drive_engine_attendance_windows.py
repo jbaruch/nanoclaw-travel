@@ -28,6 +28,7 @@ from reconcile import RouteAdmission, plan_reconcile  # noqa: E402
 from reconcile_sweep import (  # noqa: E402
     _calendar_busy_windows,
     build_sweep_payload,
+    make_route,
     meeting_anchor,
 )
 from scan import scan  # noqa: E402
@@ -333,6 +334,58 @@ def test_calendar_pair_and_outside_drives_repeat_without_duplicate_or_skip_notic
     payload = build_sweep_payload(applied, skipped)
     assert len(calendar.events) == 4
     assert payload["data"]["message"] is not None  # real outside appointment notice remains
+
+
+@pytest.mark.parametrize(("minute", "underway"), [(30, False), (50, True)])
+def test_same_place_attendance_retains_only_underway_outbound_without_maps(minute, underway):
+    from unittest.mock import Mock
+
+    from calendar_apply import build_create_args
+
+    attendance, itinerary = model()
+    window = timedelta(days=2)
+    blocks, _, _ = attendance_desired_blocks(
+        (attendance,),
+        itinerary=itinerary,
+        route=lambda *_: timedelta(minutes=20),
+        now=NOW,
+        window=window,
+    )
+    outbound = next(b for b in blocks if b.kind == "attendance_outbound")
+    current = parse_block(
+        {"id": "prior-outbound", **build_create_args(outbound, calendar_id="primary")}
+    )
+    assert current is not None
+
+    # Lodging now resolves to the venue for both legs of the same attendance day.
+    revised_schedule = schedule()
+    for item in revised_schedule:
+        if item["type"] == "Lodging":
+            item["location"] = VENUE
+    revised = itinerary_for([], revised_schedule, home_address="Home", attendances=(attendance,))
+    now = NOW.replace(hour=8, minute=minute)
+    assert now < outbound.anchor
+    assert (outbound.start < now) == underway
+    maps = Mock()
+    desired, _, held = attendance_desired_blocks(
+        (attendance,),
+        itinerary=revised,
+        route=make_route(maps),
+        now=now,
+        window=window,
+        admission=RouteAdmission([current], now=now),
+    )
+    maps.travel_time.assert_not_called()
+    assert desired == []
+    plan = plan_reconcile(desired, [current], held=frozenset(leg.key for leg in held), now=now)
+    if underway:
+        [leg] = held
+        assert leg.key == (outbound.identity, outbound.kind)
+        assert leg.reason == "attendance commute has already begun; retain prior leg"
+        assert plan.is_noop
+    else:
+        assert held == []
+        assert [action.event_id for action in plan.deletes] == [current.event_id]
 
 
 @pytest.mark.parametrize("fault", ["route", "conflict", "base"])

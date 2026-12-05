@@ -27,7 +27,9 @@ from airport_facts_cache import StaticAirport  # noqa: E402
 from block_codec import ParsedBlock, parse_block  # noqa: E402
 from calendar_apply import build_create_args  # noqa: E402
 from flight_identity import TRIPIT, Flight  # noqa: E402
+from itinerary import AttendancePresence, Itinerary  # noqa: E402
 from maps_client import MapsError, TravelTime  # noqa: E402
+from meeting_source import TripPresence  # noqa: E402
 from reconcile import Create, Delete, DesiredBlock, ReconcilePlan  # noqa: E402
 from reconcile_sweep import (  # noqa: E402
     AirportUnresolved,
@@ -40,6 +42,7 @@ from reconcile_sweep import (  # noqa: E402
     build_plan,
     make_route,
 )
+from scan import MeetingClass  # noqa: E402
 
 UTC = UTC
 HOME = "12 Example St, TN"
@@ -987,6 +990,69 @@ class _PresenceTrip:
         self.check_out = None
         self.span_start = datetime(2020, 8, start_day, tzinfo=UTC)
         self.span_end = datetime(2020, 8, end_day, tzinfo=UTC)
+
+
+def test_trip_presence_routes_covered_meeting_to_keep_ordinary_meeting_last():
+    trip = _PresenceTrip("trip", "Example Hotel")
+    day = datetime(2020, 8, 15, tzinfo=UTC)
+    covered = MeetingClass(
+        "covered",
+        "Conference session",
+        "skipped",
+        "covered by attendance",
+        location="Example Conference Hall",
+        start=day.replace(hour=10),
+        end=day.replace(hour=11),
+        attendance_id="conference",
+    )
+    ordinary = MeetingClass(
+        "ordinary",
+        "Offsite meeting",
+        "needs_decision",
+        "ordinary meeting",
+        location="Example Office",
+        start=day.replace(hour=15),
+        end=day.replace(hour=16),
+    )
+    itinerary = Itinerary(
+        None,
+        home_address=HOME,
+        attendances=(
+            AttendancePresence(
+                "conference",
+                day.replace(hour=9),
+                day.replace(hour=12),
+                day + timedelta(days=1),
+                "Example Conference Hall",
+            ),
+        ),
+    )
+    routes = {
+        ("Example Hotel", "Example Office"): timedelta(minutes=20),
+        ("Example Hotel", "Example Conference Hall"): timedelta(minutes=10),
+    }
+    calls = []
+
+    def route(origin, destination):
+        pair = (origin, destination)
+        calls.append(pair)
+        return routes[pair]
+
+    # Input order differs from chronological order. The covered first meeting
+    # still counts for membership but must not receive a TripPresence entry.
+    presence = reconcile_sweep._trip_presence(
+        [trip], [ordinary, covered], route=route, itinerary=itinerary
+    )
+    assert presence == {"ordinary": TripPresence("Example Hotel", is_first=False, is_last=True)}
+    assert calls == [
+        ("Example Hotel", "Example Office"),
+        ("Example Hotel", "Example Conference Hall"),
+    ]
+
+    # The same covered meeting on its own needs no reachability evidence.
+    calls.clear()
+    assert reconcile_sweep._trip_presence([trip], [covered], route=route, itinerary=itinerary) == {}
+    assert calls == []
 
 
 class _PresenceMeeting:

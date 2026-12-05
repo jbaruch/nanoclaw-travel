@@ -1196,6 +1196,101 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
         assert drive.baseline_seconds == 660
 
 
+@pytest.mark.parametrize("exact_alias", [True, False])
+def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_alias):
+    import conference_attendance
+    from conference_attendance import Attendance, AttendanceDay
+
+    real_meetings = reconcile_sweep.meeting_desired_blocks
+    real_build = reconcile_sweep.build_plan
+    _stub_live_clients(monkeypatch, lambda: None, tmp_path)
+    monkeypatch.setattr(trip_origin, "home_airports", lambda: frozenset())
+    monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meetings)
+    monkeypatch.setattr(reconcile_sweep, "build_plan", real_build)
+
+    home, hotel, room = "12 Example St", "Hotel address", "Conference room"
+    row = Attendance(
+        id="conference",
+        starts_on="2026-09-12",
+        ends_on="2026-09-12",
+        time_zone="UTC",
+        venue_locations=(room if exact_alias else "Main hall",),
+        schema_version=2,
+        venue_location=hotel,
+        days=(AttendanceDay("2026-09-12", "14:00", "20:00", "owner", None),),
+    )
+    monkeypatch.setattr(conference_attendance, "load_attendances", lambda: (row,))
+    schedule = [
+        {"type": "Trip", "summary": "Conference", "start": "2026-09-12", "end": "2026-09-13"},
+        {
+            "type": "Lodging",
+            "summary": "Check-in: Hotel",
+            "location": hotel,
+            "start": "2026-09-12T12:00:00Z",
+        },
+        {
+            "type": "Lodging",
+            "summary": "Check-out: Hotel",
+            "location": hotel,
+            "start": "2026-09-13T12:00:00Z",
+        },
+    ]
+    monkeypatch.setattr(trip_origin, "load_travel_schedule", lambda: schedule)
+    event = {
+        "id": "talk",
+        "summary": "Session",
+        "location": room,
+        "start": {"dateTime": "2026-09-12T16:00:00Z"},
+        "end": {"dateTime": "2026-09-12T17:00:00Z"},
+    }
+    monkeypatch.setattr(_EmptyFetcher, "fetch_window", lambda self, **_: [event])
+    owned, plans, calls = [], [], []
+    monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
+    monkeypatch.setattr(
+        reconcile_sweep, "finish_sweep", lambda plan, *_, **_kw: plans.append(plan) or {"data": {}}
+    )
+    monkeypatch.setattr(
+        maps_client.MapsClient,
+        "from_env",
+        classmethod(lambda cls, **_: maps_client.MapsClient("offline")),
+    )
+
+    def google_response(url, timeout):
+        query = parse_qs(urlsplit(url).query)
+        pair = (query["origins"][0], query["destinations"][0])
+        calls.append(pair)
+        seconds, meters = {(hotel, hotel): (0, 0), (hotel, room): (30, 150)}.get(pair, (1800, 1000))
+        element = {
+            "status": "OK",
+            "duration": {"value": seconds},
+            "distance": {"value": meters},
+        }
+        return {"status": "OK", "rows": [{"elements": [element]}]}
+
+    monkeypatch.setattr(maps_client, "_get_json", google_response)
+    reconcile_sweep._run_sweep()
+    assert len(plans[-1].creates) == 2  # only the trip's outer legs
+    owned.extend(
+        {"id": entry.desired.kind, **build_create_args(entry.desired, calendar_id="primary")}
+        for entry in plans[-1].creates
+    )
+
+    class HalfHourLater(_FrozenDatetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(minutes=30)
+
+    monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
+    calls.clear()
+    warm = reconcile_sweep._run_sweep()
+    assert plans[-1].is_noop
+    expected = [(home, hotel)]  # drive-or-fly verdict still needs evidence
+    if not exact_alias:
+        expected.append((hotel, room))  # a room without an alias still needs proximity evidence
+    assert calls == expected
+    assert warm["data"]["distance_matrix_attempts"] == len(expected)
+
+
 # --- talk-prep Prep window seam (#381) ---------------------------------------
 
 
