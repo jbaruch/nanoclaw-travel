@@ -526,7 +526,7 @@ The advisory findings from the policy review of #272, folded into a round that w
 
 ### Added — the account this plugin has been reading through a keyhole
 
-TripIt holds every trip Baruch has ever taken, with confirmation numbers, costs, and the hotel he stayed at in Tel Aviv in April. This plugin has been reading it through a `.ics` feed that carries a rolling ~90-day window and no PNRs. On 2026-08-15 a "where did we stay last time in Israel" question ended with an agent hand-parsing that `.ics` — the trip had aged out five days earlier, and the answer was a guess dressed as a lookup.
+TripIt holds the traveller's full booking history, including confirmation numbers, costs, and lodging details. This plugin has been reading it through a `.ics` feed that carries a rolling ~90-day window and no PNRs. Take a fictional example: asked "where did we stay last time in Cedar Bay?", an agent parsing that `.ics` after the trip had aged out could only guess.
 
 `jbaruch/tripit-api` is a read-only REST + MCP service over the full account, and its `using-tripit` skill is now the source-of-record for travel already booked or flown: `flight-data-locality` says so, and a second history source is forbidden on the same terms as a second flight-data API. The skill loads as a co-loaded overlay tile next to this plugin. It is not vendored here — it has its own release train, its own tests, and behaviour that keeps moving (per-endpoint scope defaults, never-retry-a-503, the truncation contract). A copy in this repo would be a second source of truth for all of it.
 
