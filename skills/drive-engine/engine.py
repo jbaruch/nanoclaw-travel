@@ -269,7 +269,8 @@ def _build_arrival(
     ):
         # The meeting source plans the drive out of this airport, if needed.
         return None, None, False
-    planned = position_at(itinerary, anchor)
+    # The first hotel can be the arrival destination before check-in.
+    planned = itinerary.addressable_lodging_in_period(anchor) or position_at(itinerary, anchor)
     destination = planned.address
     destination_label = _dest_label(planned)
     if destination is None:

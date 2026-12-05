@@ -129,8 +129,8 @@ def test_connection_chain_yields_only_ground_endpoints():
     assert len(result.plan.creates) == 2
 
 
-def test_round_trip_closing_arrival_returns_home_on_trip_end_day():
-    """Regression for the live BNA→San Francisco block on the return landing.
+def test_round_trip_arrivals_use_first_lodging_and_return_home_on_trip_end_day():
+    """The outbound arrival goes to the first hotel before check-in (#407).
 
     The Trip wrapper and last lodging remain active through the return date. The
     chain still began from home and closes at its opening airport, so its final
@@ -202,9 +202,10 @@ def test_round_trip_closing_arrival_returns_home_on_trip_end_day():
         create.desired for create in result.plan.creates if create.desired.kind == "airport_arrival"
     ]
     assert [arrival.destination for arrival in arrivals] == [
-        "San Francisco, CA",
+        "1 Market St, San Francisco, CA",
         HOME,
     ]
+    assert arrivals[0].summary == "Drive: SFO → 1 Market St, San Francisco, CA"
     assert arrivals[-1].summary == "Drive: BNA → home"
 
     stale = ParsedBlock(
