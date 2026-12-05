@@ -25,7 +25,7 @@ blocks in one sweep.
 
 from __future__ import annotations
 
-from collections.abc import Sequence, Set
+from collections.abc import Callable, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -186,8 +186,15 @@ class RouteAdmission:
     The caller still runs the ordinary planning and reconcile policy on it.
     """
 
-    def __init__(self, current: Sequence[ParsedBlock], *, now: datetime):
+    def __init__(
+        self,
+        current: Sequence[ParsedBlock],
+        *,
+        now: datetime,
+        needs_live_route: Callable[[str, datetime], bool] | None = None,
+    ):
         self.now = now
+        self.needs_live_route = needs_live_route
         self.by_key: dict[tuple[str, str], list[ParsedBlock]] = {}
         for block in current:
             if block.generation == GEN_UNIFIED and block.identity and block.kind:
@@ -226,6 +233,10 @@ class RouteAdmission:
         span = end - start
         # Edited or charging-extended native intervals aren't route-only plans.
         if span.total_seconds() != block.baseline_seconds:
+            return None
+        # If EV planning needs measured distance, route in the leg builder so
+        # ordinary timing and reachability consume the same fresh Maps result.
+        if self.needs_live_route is not None and self.needs_live_route(identity, start):
             return None
         return span
 

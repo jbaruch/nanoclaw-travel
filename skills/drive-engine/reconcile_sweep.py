@@ -36,6 +36,7 @@ import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -694,7 +695,47 @@ def _on_path(name: str) -> None:
         sys.path.insert(0, str(target))
 
 
-def _ev_adjuster(config, route, distances, now, busy_windows=()):
+class _EVVehicles:
+    """Share lazy vehicle selection between route admission and charging."""
+
+    def __init__(self, preferences, now):
+        self.preferences = preferences
+        self.now = now
+        self.resolved: dict[str | None, str | None] = {}
+
+    @cached_property
+    def provider(self):
+        from tesla_planning import TeslaPlanning
+
+        return TeslaPlanning(now=self.now, configured=self.preferences is not None)
+
+    def selector(self, identity: str) -> tuple[bool, str | None]:
+        if (preferences := self.preferences) is None:
+            return True, None
+        driver = preferences["event_drivers"].get(identity)
+        event_vehicle = preferences["event_vehicles"].get(identity)
+        person_vehicle = preferences["person_vehicles"].get(driver)
+        if (event_vehicle and person_vehicle and event_vehicle != person_vehicle) or (
+            driver and not person_vehicle and not event_vehicle
+        ):
+            return False, None
+        return True, event_vehicle or person_vehicle or preferences["default_vehicle"]
+
+    def vehicle(self, selector: str | None) -> str | None:
+        if selector not in self.resolved:
+            self.resolved[selector] = self.provider.vehicle(selector)
+        return self.resolved[selector]
+
+    def needs_live_route(self, identity: str, start: datetime) -> bool:
+        from ev_charging import FORECAST_HORIZON
+
+        if start > self.now + FORECAST_HORIZON:
+            return False
+        valid, selector = self.selector(identity)
+        return valid and self.vehicle(selector) is not None
+
+
+def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
     """One read-only Tesla adapter for this complete sweep, never a state writer."""
     from ev_charging import (
         FORECAST_HORIZON,
@@ -704,9 +745,9 @@ def _ev_adjuster(config, route, distances, now, busy_windows=()):
         PlanningOptions,
         adjust_charging,
     )
-    from tesla_planning import TeslaPlanning
 
     preferences = config.get("ev_planning")
+    vehicles = vehicles if vehicles is not None else _EVVehicles(preferences, now)
     options = PlanningOptions()
     charges = []
     if preferences is not None:
@@ -732,7 +773,7 @@ def _ev_adjuster(config, route, distances, now, busy_windows=()):
     def adjust(blocks, windows, current, held=()):
         if not blocks:
             return blocks, []
-        provider = TeslaPlanning(now=now, configured=preferences is not None)
+        provider = vehicles.provider
         selected = {}
         resolved_selectors = {}
         unavailable_keys = set()
@@ -740,21 +781,12 @@ def _ev_adjuster(config, route, distances, now, busy_windows=()):
             if block.end <= now or block.start > now + FORECAST_HORIZON:
                 unavailable_keys.add((block.identity, block.kind))
                 continue
-            selector = None
-            if preferences is not None:
-                driver = preferences["event_drivers"].get(block.identity)
-                event_vehicle = preferences["event_vehicles"].get(block.identity)
-                person_vehicle = preferences["person_vehicles"].get(driver)
-                if event_vehicle and person_vehicle and event_vehicle != person_vehicle:
-                    provider.unavailable()
-                    unavailable_keys.add((block.identity, block.kind))
-                    continue
-                selector = event_vehicle or person_vehicle or preferences["default_vehicle"]
-                if driver and not person_vehicle and not event_vehicle:
-                    provider.unavailable()
-                    unavailable_keys.add((block.identity, block.kind))
-                    continue
-            vehicle = provider.vehicle(selector)
+            valid, selector = vehicles.selector(block.identity)
+            if not valid:
+                provider.unavailable()
+                unavailable_keys.add((block.identity, block.kind))
+                continue
+            vehicle = vehicles.vehicle(selector)
             if vehicle is not None:
                 selected[(block.identity, block.kind)] = vehicle
                 resolved_selectors[selector] = vehicle
@@ -785,16 +817,9 @@ def _ev_adjuster(config, route, distances, now, busy_windows=()):
         from block_codec import parse_ev_note
 
         def possible_vehicle(identity):
-            selector = None
-            if preferences is not None:
-                driver = preferences["event_drivers"].get(identity)
-                event_vehicle = preferences["event_vehicles"].get(identity)
-                person_vehicle = preferences["person_vehicles"].get(driver)
-                if (event_vehicle and person_vehicle and event_vehicle != person_vehicle) or (
-                    driver and not person_vehicle and not event_vehicle
-                ):
-                    return None
-                selector = event_vehicle or person_vehicle or preferences["default_vehicle"]
+            valid, selector = vehicles.selector(identity)
+            if not valid:
+                return None
             # No extra reads for held selectors. Unknown identity remains possible
             # for every selected car; exact cached canonical aliases may narrow it.
             return resolved_selectors.get(selector) or (
@@ -1853,8 +1878,6 @@ def _run_sweep() -> dict:
     )
     current_blocks = [b for b in (parse_block(e) for e in _items(raw)) if b is not None]
 
-    admission = RouteAdmission(current_blocks, now=now)
-
     # --- meeting side: fetch calendar, mask flights by IDENTITY (R5), scan ---
     # scan() requires a non-empty home_address. If neither the config nor the
     # user_profile provided one (#162), SKIP the meeting side with a diagnostic
@@ -1895,6 +1918,12 @@ def _run_sweep() -> dict:
             if not (isinstance(e, dict) and is_flight_event(e.get("summary"), known_codes))
         ]
         busy_windows = _calendar_busy_windows(events)
+    vehicles = _EVVehicles(config.get("ev_planning"), now)
+    admission = RouteAdmission(
+        current_blocks,
+        now=now,
+        needs_live_route=vehicles.needs_live_route if busy_windows is not None else None,
+    )
     if home:
         skips = load_active_skips(now)
 
@@ -2032,7 +2061,7 @@ def _run_sweep() -> dict:
         held=meeting_held + lodging_held,
         itinerary=itinerary,
         postarrival_meetings=postarrival_meetings,
-        adjust_drives=_ev_adjuster(config, route, route_distances, now, busy_windows),
+        adjust_drives=_ev_adjuster(config, route, route_distances, now, busy_windows, vehicles),
     )
 
     skipped = list(result.skipped) + list(meeting_skipped) + list(lodging_skipped)

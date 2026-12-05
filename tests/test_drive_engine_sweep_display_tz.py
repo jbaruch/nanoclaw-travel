@@ -37,7 +37,7 @@ import reconcile_sweep  # noqa: E402
 import skip_state  # noqa: E402
 import state  # noqa: E402
 import trip_origin  # noqa: E402
-from calendar_apply import build_create_args  # noqa: E402
+from calendar_apply import build_create_args, build_patch_args  # noqa: E402
 from operator_tz import OperatorTz  # noqa: E402
 from reconcile import ReconcilePlan  # noqa: E402
 
@@ -221,12 +221,24 @@ def test_home_metro_placeholder_routes_meeting_from_current_home(monkeypatch, tm
 
 
 def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch, tmp_path):
+    import tesla_planning
+
     real_meeting_blocks = reconcile_sweep.meeting_desired_blocks
     real_build_plan = reconcile_sweep.build_plan
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
     monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meeting_blocks)
     monkeypatch.setattr(reconcile_sweep, "build_plan", real_build_plan)
-    monkeypatch.setattr(reconcile_sweep, "_ev_adjuster", lambda *_: None)
+
+    def unexpected_estimate(*_):
+        pytest.fail("A leg without a selected vehicle must not request an estimate")
+
+    monkeypatch.setattr(
+        tesla_planning,
+        "TeslaPlanning",
+        lambda **_: SimpleNamespace(
+            vehicle=lambda _: None, estimate=unexpected_estimate, navigation=list
+        ),
+    )
     now = _FrozenDatetime.now(UTC)
 
     def meeting(identity, venue, hours):
@@ -611,12 +623,12 @@ def test_unknown_attendance_schema_stops_sweep_before_apply(monkeypatch, tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("charging", "repeat_distance_available"),
-    [(True, True), (False, True), (False, False)],
-    ids=["charging", "no-charging", "no-repeat-distance"],
+    ("charging", "repeat_distance_available", "duration_drift"),
+    [(True, True, False), (False, True, False), (False, False, False), (False, True, True)],
+    ids=["charging", "no-charging", "no-repeat-distance", "30-to-90-minutes"],
 )
 def test_ev_enabled_sweep_measures_route_distance_on_repeat(
-    monkeypatch, tmp_path, charging, repeat_distance_available
+    monkeypatch, tmp_path, charging, repeat_distance_available, duration_drift
 ):
     import tesla_planning
     from ev_charging import EnergySample
@@ -666,14 +678,11 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
     class Maps:
         def travel_time(self, origin, destination):
             routes.append((origin, destination))
-            if distance_meters is None:
-                raise maps_client.MapsError("MALFORMED_RESPONSE", "Missing distance")
             return TravelTime(duration, None, 1, distance_meters, origin, destination, "google")
 
     monkeypatch.setattr(maps_client.MapsClient, "from_env", classmethod(lambda cls, **_: Maps()))
     monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
     selectors = []
-    route_counts_at_selection = []
     departures = []
     unavailable = []
 
@@ -684,7 +693,6 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
 
         def vehicle(self, selector):
             selectors.append(selector)
-            route_counts_at_selection.append(len(routes))
             return "Car"
 
         def estimate(self, vehicle, distance, departure):
@@ -713,8 +721,7 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
     assert out.start == out.end - timedelta(seconds=duration, minutes=30 if charging else 0)
     native = build_create_args(out, calendar_id="primary")
     assert ("1 charging stop, ~30 min" in native["description"]) == charging
-    assert selectors == ["Car", "Car"]
-    assert route_counts_at_selection == [2, 2]
+    assert selectors == ["Car"]
     expected_pairs = [("12 Example St", "Far venue"), ("Far venue", "12 Example St")]
     assert routes == expected_pairs  # distance and duration share the actual Maps results
     assert departures[-1][2] == out.start
@@ -734,19 +741,36 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
     monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
     routes.clear()
     selectors.clear()
-    route_counts_at_selection.clear()
     departures.clear()
     if not repeat_distance_available:
-        distance_meters = None
+        distance_meters = 0  # No usable measured distance, even with a duration.
+    if duration_drift:
+        duration = 5400
+        distance_meters = 23000
+        expected_km = 23
     reconcile_sweep._run_sweep()
 
-    # A plain Calendar block might save its traffic lookup, but not the
-    # measured distance EV needs. A missing provider distance isn't inferred.
-    assert routes == (expected_pairs if repeat_distance_available else expected_pairs[:1])
-    assert selectors == ["Car", "Car"]
-    if not charging:
-        assert route_counts_at_selection == [0, 0]  # Maps reads came from EV, not leg planning.
-    assert plans[-1].is_noop
+    assert routes == expected_pairs
+    assert selectors == ["Car"]
+    if duration_drift:
+        assert not plans[-1].creates and not plans[-1].deletes
+        patches = {
+            update.event_id: build_patch_args(
+                update.desired, event_id=update.event_id, calendar_id="primary"
+            )
+            for update in plans[-1].updates
+        }
+        assert {
+            event_id: (patch["start"]["dateTime"], patch["end"]["dateTime"])
+            for event_id, patch in patches.items()
+        } == {
+            "meeting_outbound": ("2026-09-11T16:30:00+00:00", "2026-09-11T18:00:00+00:00"),
+            "meeting_return": ("2026-09-11T19:00:00+00:00", "2026-09-11T20:30:00+00:00"),
+        }
+        assert all(update.desired.baseline_seconds == 5400 for update in plans[-1].updates)
+        assert departures == [("Car", 23, datetime(2026, 9, 11, 16, 30, tzinfo=UTC))]
+    else:
+        assert plans[-1].is_noop
     if repeat_distance_available:
         assert {distance for _, distance, _ in departures} == {expected_km}
         assert not unavailable
@@ -851,9 +875,14 @@ def test_no_home_sweep_protects_busy_events_from_airport_charging_extension(
     )
     actual_adjuster = reconcile_sweep._ev_adjuster
 
-    def adjusted(config, route, distances, clock, busy_windows=()):
+    def adjusted(config, route, distances, clock, busy_windows=(), vehicles=None):
         return actual_adjuster(
-            config, route, {("Hotel", "AAA"): 10, ("BBB", "Hotel"): 395}, clock, busy_windows
+            config,
+            route,
+            {("Hotel", "AAA"): 10, ("BBB", "Hotel"): 395},
+            clock,
+            busy_windows,
+            vehicles,
         )
 
     monkeypatch.setattr(reconcile_sweep, "_ev_adjuster", adjusted)
