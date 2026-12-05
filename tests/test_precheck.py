@@ -2876,22 +2876,31 @@ def _budget_cycle(
     return events, client.return_value, clock
 
 
+@pytest.mark.parametrize("hours_earlier", [0, 6], ids=["in-window", "booked-outside-window"])
 def test_flight_that_may_need_the_airport_lookup_defers_past_its_reserve(
-    state_root: Path, monkeypatch, capsys
+    state_root: Path, monkeypatch, capsys, hours_earlier: int
 ):
     """P4: flight 1's slow poll ends at 9.9 s. Flight 2 is due with a fresh fix and
     no cached coordinates, so it may pay get_flight + get_airport + Maps (24 s)
     and would end at 33.9 s, past the 30 s kill. It defers to the next cycle
     instead; its state is untouched and no alert is derived from the skipped
     presence check."""
+    offset = timedelta(hours=hours_earlier)
+    prior_poll = datetime(2026, 5, 18, 15, tzinfo=UTC) - offset
     events, byair, clock = _budget_cycle(
-        state_root, monkeypatch, first_flight_seconds=9.9, second_cached=False
+        state_root,
+        monkeypatch,
+        first_flight_seconds=9.9,
+        second_cached=False,
+        now=_BUDGET_NOW - offset,
+        gps_captured_at=(datetime.fromisoformat(_FRESH_AT_BNA) - offset).isoformat(),
+        last_polled_at=prior_poll.isoformat(),
     )
     assert byair.get_flight.call_count == 1
     byair.get_airport.assert_not_called()
     assert clock["t"] <= _kill_limit()
     assert [e for e in events if e["event"]["reason"] == "time_to_leave"] == []
-    assert must(read_flight_state(2))["last_polled_at"] == "2026-05-18T15:00:00Z"
+    assert must(read_flight_state(2))["last_polled_at"] == prior_poll.isoformat()
     assert "deferring 1 to next cycle" in capsys.readouterr().err
 
 
@@ -2926,14 +2935,6 @@ def test_flight_with_budget_left_looks_up_the_airport_and_stays_silent_there(
     "case",
     [
         pytest.param({"second_time_to_leave_fired": True}, id="marker-already-fired"),
-        pytest.param(
-            {
-                "now": datetime(2026, 5, 18, 10, 0, tzinfo=UTC),
-                "gps_captured_at": "2026-05-18T09:55:00Z",
-                "last_polled_at": "2026-05-18T09:00:00Z",
-            },
-            id="departure-beyond-the-travel-query-window",
-        ),
         pytest.param({"maps_configured": False}, id="maps-not-configured"),
         pytest.param({"gps": False}, id="no-fresh-fix"),
     ],
@@ -2941,7 +2942,7 @@ def test_flight_with_budget_left_looks_up_the_airport_and_stays_silent_there(
 def test_airport_lookup_is_not_made_when_no_time_to_leave_can_fire(
     state_root: Path, monkeypatch, case: dict
 ):
-    """Outside the marker / window / fresh-fix / Maps gates the alert is silent
+    """Outside the marker / fresh-fix / Maps gates the alert is silent
     whatever presence says, so the lookup is neither made nor reserved for:
     flight 2 starts at 9.9 s and polls."""
     _, byair, _ = _budget_cycle(
@@ -3289,6 +3290,45 @@ def test_maps_stops_at_effective_departure_even_if_check_in_stays_open(
         assert byair.get_flight.call_count == 10
         byair.get_airport.assert_not_called()
     maps.travel_time.assert_not_called()
+
+
+@pytest.mark.parametrize("at_airport", [False, True], ids=["no-gps", "at-airport"])
+def test_earlier_effective_departure_opens_maps_window_before_booked_departure(
+    state_root: Path, monkeypatch, at_airport
+):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T09:45:00Z")
+    live_departure = datetime(2026, 5, 18, 16, 30, tzinfo=UTC)
+    # 5h45 until the live departure, but 6h15 until the 17:00 booking.
+    now = datetime(2026, 5, 18, 10, 45, tzinfo=UTC)
+    before_window = now - timedelta(minutes=20)
+    if at_airport:
+        _write_current_location(
+            state_root, latitude=_BNA_LAT, longitude=_BNA_LON, captured_at=before_window.isoformat()
+        )
+    maps = MagicMock(wraps=_FixedTravelMaps(30 * 60))
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    with patch("precheck.ByAirClient.from_env") as client:
+        byair = client.return_value
+        byair.get_flight.return_value = _bna_flight(
+            computed_status="check_in_open", dep_time=live_departure.isoformat()
+        )
+        byair.get_airport.return_value = _BNA_AIRPORT
+        precheck._run_cycle(now_utc=before_window)
+        byair.get_flight.assert_called_once_with(flight_id=12345)
+        byair.get_airport.assert_not_called()
+        maps.travel_time.assert_not_called()
+
+        precheck._run_cycle(now_utc=now)
+        assert byair.get_flight.call_count == 2
+        if at_airport:
+            byair.get_airport.assert_called_once_with(98)
+            maps.travel_time.assert_not_called()
+        else:
+            byair.get_airport.assert_not_called()
+            maps.travel_time.assert_called_once_with(
+                origin="1 Example Street, Nashville, TN",
+                destination="Nashville International Airport",
+            )
 
 
 def test_actual_delay_moves_leave_warning_and_pending_retry_does_not_query_maps(

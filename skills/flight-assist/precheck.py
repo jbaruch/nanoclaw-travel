@@ -198,9 +198,10 @@ _MAPS_CALL_TIMEOUT_SECONDS = _MAPS_HTTP_CALL_TIMEOUT_SECONDS * _MAPS_MAX_SERIAL_
 # `_process_flight`, between the poll and the Maps query. It runs only on a flight
 # due to poll with a fresh GPS fix, the
 # `time_to_leave` marker unfired, Maps configured and departure inside
-# `_TIME_TO_LEAVE_QUERY_WINDOW_HOURS`, so `_run_cycle` holds back
-# `_AIRPORT_LOOKUP_RESERVE_SECONDS` from the start deadline of exactly those
-# flights and leaves ordinary cycles their full budget. The reserve defers a
+# `_TIME_TO_LEAVE_QUERY_WINDOW_HOURS`. Because the fresh flight response can
+# move the departure into that window, `_run_cycle` holds back
+# `_AIRPORT_LOOKUP_RESERVE_SECONDS` before polling without using booked time
+# to rule out a lookup. The reserve defers a
 # flight, never the lookup: a lookup skipped near the kill would turn fresh
 # at-airport GPS into permission to alert. The per-call bounds leave room for
 # both the lookup and the real operator-zone reader in one flight.
@@ -1007,28 +1008,8 @@ def _oldest_poll_first(flight_ids: list[int]) -> list[int]:
     return [next(known) if fid in observed else fid for fid in flight_ids]
 
 
-def _may_need_airport_lookup(
-    *,
-    gps_fresh: bool,
-    maps_configured: bool,
-    time_to_leave_fired: bool,
-    scheduled_dep_time: str | None,
-    now_utc: datetime,
-) -> bool:
-    """Whether a `time_to_leave` could fire, so airport coordinates are worth a call.
-
-    Mirrors the gates `_maybe_query_travel_time` and `check_time_to_leave` apply
-    before presence can matter: a fresh fix to compare, Maps configured, the
-    marker unfired, and departure inside the travel-query window. Outside them
-    the gate stays silent whatever the presence verdict is, so skipping the
-    lookup there changes no alert (#349).
-    """
-    if not gps_fresh or not maps_configured or time_to_leave_fired:
-        return False
-    dep_dt = _parse_iso8601(scheduled_dep_time)
-    if dep_dt is None:
-        return False
-    return dep_dt - now_utc <= timedelta(hours=_TIME_TO_LEAVE_QUERY_WINDOW_HOURS)
+def _in_travel_query_window(departure: datetime, now_utc: datetime) -> bool:
+    return timedelta(0) < departure - now_utc <= timedelta(hours=_TIME_TO_LEAVE_QUERY_WINDOW_HOURS)
 
 
 def _may_lookup_airport(
@@ -1042,10 +1023,10 @@ def _may_lookup_airport(
 ) -> bool:
     """Whether processing this flight this cycle could call `get_airport`.
 
-    Same inputs as `_process_flight`, behind the same `_due_for_poll` gate, so
-    the pre-pass reserve and the in-flight lookup agree. A flight with no state
-    is first seen this cycle: its departure is unknown until byAir answers, so
-    it may. So may a flight whose record does not read; the record still fails
+    Use the same GPS, marker, and polling gates as `_process_flight`. The
+    effective departure is unknown until byAir answers, so do not use the
+    booked time to omit the reserve. A flight whose record does not read may
+    also need the reserve; the record still fails
     loudly at its own turn to poll (#312 `_may_spawn_reader`).
     """
     if gps is None:
@@ -1064,13 +1045,7 @@ def _may_lookup_airport(
     fired = bool((prior_state.get("phase_markers") or {}).get("time_to_leave_fired")) or (
         "time_to_leave_fired" in delivery.confirmed_markers(flight_id)
     )
-    return _may_need_airport_lookup(
-        gps_fresh=True,
-        maps_configured=maps_configured or has_pending_leave,
-        time_to_leave_fired=fired,
-        scheduled_dep_time=prior_state.get("scheduled_dep_time"),
-        now_utc=now_utc,
-    )
+    return not fired
 
 
 def _check_connection_risks(
@@ -1202,15 +1177,11 @@ def _process_flight(
         byair=byair,
         gps=gps,
         lookup_wanted=(
-            leave_by_dep is not None
-            and now_utc < leave_by_dep
-            and _may_need_airport_lookup(
-                gps_fresh=gps is not None,
-                maps_configured=maps is not None or pending_leave is not None,
-                time_to_leave_fired=bool(phase_markers.get("time_to_leave_fired", False)),
-                scheduled_dep_time=scheduled_dep_time,
-                now_utc=now_utc,
-            )
+            gps is not None
+            and (maps is not None or pending_leave is not None)
+            and not phase_markers.get("time_to_leave_fired")
+            and leave_by_dep is not None
+            and _in_travel_query_window(leave_by_dep, now_utc)
         ),
     )
     if dep_lat is not None and dep_lon is not None:
@@ -1572,14 +1543,9 @@ def _maybe_query_travel_time(
     change can re-query on this very poll. Failures clear the early gate and
     leave the next flight poll free to retry.
     """
-    if maps is None:
+    if maps is None or not _in_travel_query_window(departure, now_utc):
         return None, None
     booked_departure = _parse_iso8601(scheduled_dep_time)
-    if booked_departure is None:
-        return None, None
-    query_window = timedelta(hours=_TIME_TO_LEAVE_QUERY_WINDOW_HOURS)
-    if max(booked_departure, departure) - now_utc > query_window:
-        return None, None
     # Even a zero-minute drive cannot turn this poll into a timely warning.
     latest_leave_by = departure - timedelta(minutes=TIME_TO_LEAVE_BUFFER_MINUTES)
     if (
@@ -1606,7 +1572,7 @@ def _maybe_query_travel_time(
                 destination,
                 dep_airport.get("id"),
                 dep_airport.get("code"),
-                booked_departure.astimezone(UTC).isoformat(),
+                booked_departure.astimezone(UTC).isoformat() if booked_departure else None,
                 raw_flight.get("scheduledDepTime"),
                 raw_flight.get("depTime"),
             ]
