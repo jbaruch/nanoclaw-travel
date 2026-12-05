@@ -1250,7 +1250,9 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         reconcile_sweep, "finish_sweep", lambda plan, *_, **_kw: plans.append(plan) or {"data": {}}
     )
     monkeypatch.setattr(
-        maps_client.MapsClient, "from_env", classmethod(lambda cls, **kw: cls("offline", **kw))
+        maps_client.MapsClient,
+        "from_env",
+        classmethod(lambda cls, **_: maps_client.MapsClient("offline")),
     )
 
     def google_response(url, timeout):
