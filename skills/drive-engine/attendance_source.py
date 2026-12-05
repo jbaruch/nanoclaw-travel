@@ -17,6 +17,7 @@ from reconcile import DesiredBlock, HeldLeg, RouteAdmission
 from scan import same_place
 
 RouteFn = Callable[[str, str], timedelta | None]
+_BEGUN_REASON = "attendance commute has already begun; retain prior leg"
 
 
 def occurrence_scopes(rows: tuple[Attendance, ...]) -> tuple[AttendanceScope, ...]:
@@ -104,14 +105,16 @@ def attendance_desired_blocks(
                     reason = "attendance commute Calendar coverage is unknown"
                 elif base.address is None:
                     reason = "attendance commute has no grounded available base"
+                elif same_place(base.address, row.venue_location):
+                    if admission is None or not admission.has_underway_block(identity, kind):
+                        continue
+                    reason = _BEGUN_REASON
                 else:
                     origin, destination = (
                         (row.venue_location, base.address)
                         if returning
                         else (base.address, row.venue_location)
                     )
-                    if same_place(origin, destination):
-                        continue
 
                     def conflict(
                         span: timedelta, *, at=anchor, back=returning, address=base.address
@@ -119,7 +122,7 @@ def attendance_desired_blocks(
                         depart, arrive = (at, at + span) if back else (at - span, at)
                         base_instant = arrive if back else depart
                         if depart < now:
-                            return "attendance commute has already begun; retain prior leg"
+                            return _BEGUN_REASON
                         if itinerary.base_at(base_instant).address != address:
                             return "attendance commute crosses lodging/transport availability"
                         assert busy_windows is not None

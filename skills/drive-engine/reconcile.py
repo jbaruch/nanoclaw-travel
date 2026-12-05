@@ -200,6 +200,17 @@ class RouteAdmission:
             if block.generation == GEN_UNIFIED and block.identity and block.kind:
                 self.by_key.setdefault((block.identity, block.kind), []).append(block)
 
+    def has_underway_block(self, identity: str, kind: str) -> bool:
+        """Check the owned Calendar interval without admitting it as a route."""
+        return any(
+            block.start is not None
+            and block.end is not None
+            and block.start.tzinfo is not None
+            and block.end.tzinfo is not None
+            and block.start < self.now <= block.end
+            for block in self.by_key.get((identity, kind), ())
+        )
+
     def planned_span(
         self,
         identity: str,
