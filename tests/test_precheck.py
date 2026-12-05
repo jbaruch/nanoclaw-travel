@@ -2502,7 +2502,7 @@ def test_process_flight_prior_coords_still_require_a_live_airport_lookup(
 def test_process_flight_stale_or_absent_location_is_not_proof_away(state_root: Path, monkeypatch):
     """Stale or missing GPS after leave_by is not proof the owner is away."""
     _seed_leave_by_flight()
-    now = datetime(2026, 5, 18, 17, 4, 0, tzinfo=UTC)
+    now = datetime(2026, 5, 18, 16, 54, tzinfo=UTC)
     monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: _ZeroTravelMaps())
     write_config({"home_address": "1 Example Street, Nashville, TN"})
     with patch("precheck.ByAirClient.from_env") as client:
@@ -2517,7 +2517,7 @@ def test_process_flight_stale_or_absent_location_is_not_proof_away(state_root: P
         state_root,
         latitude=_NASHVILLE_DOWNTOWN_LAT,
         longitude=_NASHVILLE_DOWNTOWN_LON,
-        captured_at="2026-05-18T16:00:00Z",  # 64 min stale at 17:04
+        captured_at="2026-05-18T16:00:00Z",  # 54 min stale at 16:54
     )
     with patch("precheck.ByAirClient.from_env") as client:
         client.return_value.get_flight.return_value = _bna_flight()
@@ -2566,15 +2566,15 @@ _AWAY_AT_1704 = "2026-05-18T17:00:00Z"
 
 
 def test_process_flight_fresh_away_late_scheduled_fires_missed(state_root: Path, monkeypatch):
-    """Fresh downtown GPS, 19 min after leave_by, documented `scheduled`: the
+    """Fresh downtown GPS, 9 min after leave_by, documented `scheduled`: the
     one missed notice, after a single airport-coordinate lookup."""
     _seed_leave_by_flight()
     fired, byair = _leave_by_events(
-        datetime(2026, 5, 18, 17, 4, tzinfo=UTC),
+        datetime(2026, 5, 18, 16, 54, tzinfo=UTC),
         _status_flight("scheduled"),
         monkeypatch=monkeypatch,
         state_root=state_root,
-        gps_captured_at=_AWAY_AT_1704,
+        gps_captured_at="2026-05-18T16:50:00Z",
     )
     assert [e["missed"] for e in fired] == [True]
     byair.get_airport.assert_called_once_with(98)
@@ -2589,11 +2589,11 @@ def test_process_flight_fresh_away_late_non_predeparture_status_is_silent(
     alone in a fresh state root."""
     _seed_leave_by_flight()
     fired, _ = _leave_by_events(
-        datetime(2026, 5, 18, 17, 4, tzinfo=UTC),
+        datetime(2026, 5, 18, 16, 54, tzinfo=UTC),
         _status_flight(status),
         monkeypatch=monkeypatch,
         state_root=state_root,
-        gps_captured_at=_AWAY_AT_1704,
+        gps_captured_at="2026-05-18T16:50:00Z",
     )
     assert fired == []
 
@@ -2693,7 +2693,7 @@ def test_process_flight_flip_out_of_real_boarding_without_gps_is_silent(
 ):
     """P3/N1: a post-leave_by boarding poll at 16:40 already passed. The 16:42
     flip back to `scheduled` after a delay is not the first poll after leave_by
-    16:35, and with no location there is no proof of being away."""
+    16:40, and with no location there is no proof of being away."""
     _seed_leave_by_flight(
         last_snapshot=_boarding_now_snapshot(), last_polled_at="2026-05-18T16:40:00Z"
     )
@@ -2702,7 +2702,7 @@ def test_process_flight_flip_out_of_real_boarding_without_gps_is_silent(
         _status_flight("scheduled", dep_time="2026-05-18T17:45:00+00:00"),
         monkeypatch=monkeypatch,
         state_root=state_root,
-        travel_seconds=600,
+        travel_seconds=50 * 60,
     )
     assert fired == []
 
@@ -2720,7 +2720,7 @@ def test_process_flight_flip_out_of_real_boarding_with_away_gps_fires_missed(
         _status_flight("scheduled", dep_time="2026-05-18T17:45:00+00:00"),
         monkeypatch=monkeypatch,
         state_root=state_root,
-        travel_seconds=600,
+        travel_seconds=50 * 60,
         gps_captured_at="2026-05-18T16:38:00Z",
     )
     assert [e["missed"] for e in fired] == [True]
@@ -3074,9 +3074,9 @@ def test_live_departure_airport_identity_replaces_the_prior_airport_for_presence
     _seed_leave_by_flight(last_snapshot=cached)
     raw = _bna_flight()
     raw["depAirport"]["id"] = 777
-    now = datetime(2026, 5, 18, 17, 4, tzinfo=UTC)
+    now = datetime(2026, 5, 18, 16, 54, tzinfo=UTC)
     _write_current_location(
-        state_root, latitude=_BNA_LAT, longitude=_BNA_LON, captured_at="2026-05-18T17:00:00Z"
+        state_root, latitude=_BNA_LAT, longitude=_BNA_LON, captured_at="2026-05-18T16:50:00Z"
     )
     monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: _FixedTravelMaps(0))
     with patch("precheck.ByAirClient.from_env") as client:
@@ -3095,9 +3095,9 @@ def test_failed_live_airport_lookup_does_not_turn_prior_coords_into_away_proof(
 ):
     cached = {**_scheduled_snapshot(), "dep_lat": 40.0, "dep_lon": -105.0}
     _seed_leave_by_flight(last_snapshot=cached)
-    now = datetime(2026, 5, 18, 17, 4, tzinfo=UTC)
+    now = datetime(2026, 5, 18, 16, 54, tzinfo=UTC)
     _write_current_location(
-        state_root, latitude=_BNA_LAT, longitude=_BNA_LON, captured_at="2026-05-18T17:00:00Z"
+        state_root, latitude=_BNA_LAT, longitude=_BNA_LON, captured_at="2026-05-18T16:50:00Z"
     )
     monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: _FixedTravelMaps(0))
     with patch("precheck.ByAirClient.from_env") as client:
@@ -3138,7 +3138,7 @@ def test_one_location_snapshot_drives_presence_and_routing_when_host_replaces_it
     state_root: Path, monkeypatch, initial
 ):
     _seed_leave_by_flight()
-    now = datetime(2026, 5, 18, 17, 4, tzinfo=UTC)
+    now = datetime(2026, 5, 18, 16, 54, tzinfo=UTC)
     old = (
         (_NASHVILLE_DOWNTOWN_LAT, _NASHVILLE_DOWNTOWN_LON)
         if initial == "away"
@@ -3146,7 +3146,7 @@ def test_one_location_snapshot_drives_presence_and_routing_when_host_replaces_it
     )
     if initial is not None:
         _write_current_location(
-            state_root, latitude=old[0], longitude=old[1], captured_at="2026-05-18T17:00:00Z"
+            state_root, latitude=old[0], longitude=old[1], captured_at="2026-05-18T16:50:00Z"
         )
     maps = _FixedTravelMaps(0)
     origins: list[str] = []
@@ -3169,7 +3169,7 @@ def test_one_location_snapshot_drives_presence_and_routing_when_host_replaces_it
             state_root,
             latitude=replacement[0],
             longitude=replacement[1],
-            captured_at="2026-05-18T17:00:00Z",
+            captured_at="2026-05-18T16:50:00Z",
         )
         return _bna_flight()
 
@@ -3247,6 +3247,103 @@ def test_early_traffic_checks_are_spaced_and_leave_notice_uses_fresh_traffic(
         assert "59 min drive with current traffic" in sent[0]
         assert precheck._run_cycle(now_utc=first + timedelta(minutes=54)) == []
         assert maps.travel_time.call_count == 4
+
+
+@pytest.mark.parametrize(
+    ("dep_time", "minute"),
+    [
+        ("2026-05-18T17:00:00+00:00", 0),
+        ("2026-05-18T17:20:00+00:00", 20),
+        (None, 0),
+        ("invalid", 0),
+    ],
+)
+@pytest.mark.parametrize("away", [False, True], ids=["no-gps", "fresh-away"])
+def test_maps_stops_at_effective_departure_even_if_check_in_stays_open(
+    state_root: Path, monkeypatch, dep_time, minute, away
+):
+    departure = datetime(2026, 5, 18, 17, minute, tzinfo=UTC)
+    _seed_leave_by_flight(
+        last_snapshot={**_scheduled_snapshot(), "computed_status": "check_in_open"},
+        last_polled_at=(departure - timedelta(minutes=2)).isoformat(),
+    )
+    maps = MagicMock(wraps=_FixedTravelMaps(30 * 60))
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    with patch("precheck.ByAirClient.from_env") as client:
+        byair = client.return_value
+        byair.get_flight.return_value = _bna_flight(
+            computed_status="check_in_open", dep_time=dep_time
+        )
+        byair.get_airport.return_value = _BNA_AIRPORT
+        for minutes in range(0, 20, 2):
+            now = departure + timedelta(minutes=minutes)
+            if away:
+                _write_current_location(
+                    state_root,
+                    latitude=_NASHVILLE_DOWNTOWN_LAT,
+                    longitude=_NASHVILLE_DOWNTOWN_LON,
+                    captured_at=now.isoformat(),
+                )
+            events = precheck._run_cycle(now_utc=now)
+            assert not any(item["event"]["reason"] == "time_to_leave" for item in events)
+        assert byair.get_flight.call_count == 10
+        byair.get_airport.assert_not_called()
+    maps.travel_time.assert_not_called()
+
+
+def test_actual_delay_moves_leave_warning_and_pending_retry_does_not_query_maps(
+    state_root: Path, monkeypatch
+):
+    _seed_leave_by_flight(
+        last_snapshot={**_scheduled_snapshot(), "computed_status": "check_in_open"},
+        last_polled_at="2026-05-18T16:58:00Z",
+    )
+    booked_departure = datetime(2026, 5, 18, 17, 0, tzinfo=UTC)
+    live_departure = booked_departure + timedelta(hours=1)
+    leave_by = live_departure - timedelta(minutes=45)
+    maps = MagicMock(wraps=_FixedTravelMaps(30 * 60))
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+
+    def poll(now):
+        return [
+            item
+            for item in precheck._run_cycle(now_utc=now)
+            if item["event"]["reason"] == "time_to_leave"
+        ]
+
+    with patch("precheck.ByAirClient.from_env") as client:
+        byair = client.return_value
+        byair.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+        assert poll(booked_departure) == []
+        maps.travel_time.assert_not_called()
+        byair.get_flight.return_value["depTime"] = live_departure.isoformat()
+        assert poll(leave_by - timedelta(minutes=2)) == []
+        first = poll(leave_by)
+        assert len(first) == 1
+        assert first[0]["event"]["leave_by"] == leave_by.isoformat()
+        assert first[0]["event"]["missed"] is False
+        assert maps.travel_time.call_count == 2
+
+        send = MagicMock()
+        assert precheck._deliver(first, now_utc=leave_by, time_left=lambda: 0, send=send) == {
+            "sent": 0,
+            "send_failed": [first[0]["notification_id"]],
+        }
+        send.assert_not_called()
+        assert poll(leave_by + timedelta(minutes=2)) == []
+        assert poll(leave_by + timedelta(minutes=4)) == []
+        retry_at = leave_by + timedelta(minutes=5)
+        retry = poll(retry_at)
+        assert retry == first
+        assert maps.travel_time.call_count == 2
+        assert precheck._deliver(retry, now_utc=retry_at, time_left=lambda: 75, send=send) == {
+            "sent": 1,
+            "send_failed": [],
+        }
+        send.assert_called_once()
+        assert poll(leave_by + timedelta(minutes=7)) == []
+        assert maps.travel_time.call_count == 2
+        assert byair.get_flight.call_count == 7
 
 
 @pytest.mark.parametrize("changed", ["gps", "destination", "scheduled", "live_departure"])

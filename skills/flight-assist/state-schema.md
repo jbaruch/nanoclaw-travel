@@ -257,6 +257,8 @@ Top-level fields:
 - `last_polled_at` (RFC 3339 UTC, required) — wall-clock time of the last byAir fetch; cadence-gating consults this
 - `last_snapshot` (object, optional) — the slim ~1KB operational slice from byAir; `null` on the first run before the precheck has fetched anything
 - `traffic_recheck` (object, optional) — precheck-owned admission metadata for early Maps checks. Contains only `signature` (digest of the current origin, destination, airport identity and flight timing inputs) and `not_before` (RFC 3339 timestamp). A successful early estimate may defer another unchanged query for up to 30 minutes, ending at least 30 minutes before its projected leave-by. Missing or unusable metadata, changed inputs, or a failed query do not defer the next eligible poll. No Maps response or duration is stored here, and leave-by decisions still use a fresh estimate.
+
+Precheck uses byAir’s live departure for leave-by decisions when it parses, otherwise the booked departure. It stops Maps queries at that effective departure. A pending leave-by notice for the same effective departure can be retried from the delivery store without another traffic estimate, subject to the flight and airport-presence checks.
 - `phase_markers` (object, required) — once-per-flight consumed gates; new notification flags advance only from acknowledged successful sends, while true legacy flags remain consumed
 - `last_wake_at` (RFC 3339 UTC, optional) — when the agent was last woken for this flight
 - `last_wake_reason` (string, optional) — the most recent wake reason for debug
