@@ -65,7 +65,7 @@ python3 /home/node/.claude/skills/tessl__flight-assist/scripts/get-flight-state.
 
 Parse stdout even on exit 0. A JSON `error` means no state exists for that ID. Exit 2 reports usage or an invalid ID on stderr, so correct the argument. Other failures are state-read failures to report, not proof that the flight is missing.
 
-For delivery, match `notification_id` against `send_failed` in the operator-supplied result. The run's `sent` is a message count, not proof for a particular notice. Check later supplied run results before calling a failed send still pending. A pending notice is offered again after five minutes until it expires. Report what the evidence supports and say when delivery cannot be determined. Never send a flight notice yourself.
+For delivery, match `notification_id` against `send_failed` in the operator-supplied result. The run's `sent` is a message count, not proof for a particular notice. Check later supplied run results before calling a failed send still pending. An unconfirmed notice is offered again after its retry deadline until expiry. Report what the evidence supports and say when delivery cannot be determined. Never send a flight notice yourself.
 
 Check the logged `reconcile` status first. Run the following only if the operator asks to apply reconciliation again. It can write Calendar and flight state and has no dry-run flag:
 
