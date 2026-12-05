@@ -23,6 +23,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
 sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
 
+from block_codec import parse_block  # noqa: E402
+from calendar_apply import build_create_args  # noqa: E402
 from drive_decision import (  # noqa: E402
     DECIDED_BY_DRIVE_TIME,
     DECIDED_BY_OPERATOR,
@@ -46,7 +48,7 @@ from lodging_source import (  # noqa: E402
     lodging_desired_blocks,
     meetings_on_trip,
 )
-from reconcile import DesiredBlock  # noqa: E402
+from reconcile import DesiredBlock, RouteAdmission, plan_reconcile  # noqa: E402
 
 UTC = UTC
 HOME = "12 Example St, Sampleton, TN 37000"
@@ -209,6 +211,35 @@ def test_a_short_drive_builds_both_legs_and_asks_nothing():
     outbound, returning = blocks
     assert (outbound.origin, outbound.destination) == (HOME, HOTEL_ADDRESS)
     assert (returning.origin, returning.destination) == (HOTEL_ADDRESS, HOME)
+
+
+def test_distant_lodging_return_skips_repeat_route_without_skipping_drive_or_fly():
+    blocks, *_ = _plan(drive=timedelta(hours=2))
+    owned = []
+    for block in blocks:
+        parsed = parse_block({"id": block.kind, **build_create_args(block, calendar_id="primary")})
+        assert parsed is not None
+        owned.append(parsed)
+
+    calls = []
+
+    def route(origin, destination):
+        calls.append((origin, destination))
+        return timedelta(hours=2)
+
+    now = NOW + timedelta(minutes=30)
+    trips = find_drive_trips(_schedule(), now=now, window=timedelta(days=30))
+    repeat, _, plans, held = lodging_desired_blocks(
+        trips,
+        route=route,
+        home_address=HOME,
+        verdicts={},
+        now=now,
+        admission=RouteAdmission(owned, now=now),
+    )
+    assert calls == [(HOME, HOTEL_ADDRESS)]  # classification, not traffic refresh
+    assert plans[0].effective == VERDICT_DRIVE and not held
+    assert plan_reconcile(repeat, owned, now=now).is_noop
 
 
 def test_a_very_long_drive_builds_nothing_and_asks_nothing():

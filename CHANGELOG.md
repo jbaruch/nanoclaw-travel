@@ -5,6 +5,10 @@
 - Reduce redundant early Maps checks without changing flight polling or using stored estimates to send notices. The owner migrates flight records and the active-flight index from v8 to v9 on read, preserving existing snapshots and notice markers.
 - Stop Maps checks at the effective departure even if check-in still appears open. A live delay moves the leave-by warning, and an unchanged pending warning retries without another Maps check.
 
+## 0.3.25 — 2026-12-05
+
+- Avoid redundant Distance Matrix calls in Drive Engine (#408)
+
 ## 0.3.24 — 2026-12-04
 
 - fix(travel): Route same-day meetings without lodging (#406)
