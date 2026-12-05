@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.29 — 2026-12-05
+
+- Count Drive Engine Distance Matrix attempts in sweep diagnostics (#412)
+- Reuse successful Maps estimates within a Drive Engine sweep (#413)
+
 ## 0.3.28 — 2026-12-05
 
 - Route early airport arrivals to the first lodging (#410)
