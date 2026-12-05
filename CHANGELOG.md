@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.31 — 2026-12-05
+
+- Use a synthetic trip in the changelog example (#416)
+
 ## 0.3.30 — 2026-12-05
 
 - fix(drive-engine): skip redundant attendance membership routes (#414)
