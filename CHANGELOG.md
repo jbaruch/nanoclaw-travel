@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.28 — 2026-12-05
+
+- Route early airport arrivals to the first lodging (#410)
+
 ## 0.3.27 — 2026-12-05
 
 ### Flight Assist
