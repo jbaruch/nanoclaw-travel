@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.25 — 2026-12-05
+
+- Avoid redundant Distance Matrix calls in Drive Engine (#408)
+
 ## 0.3.24 — 2026-12-04
 
 - fix(travel): Route same-day meetings without lodging (#406)
