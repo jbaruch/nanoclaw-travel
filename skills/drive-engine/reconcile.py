@@ -70,6 +70,8 @@ class DesiredBlock:
     # persisted, so the block itself does not change shape.
     prep_for: datetime | None = None
     gps_seam: str = ""
+    # Sweep-local airport route that supplied baseline_seconds, not calendar labels.
+    route_key: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)

@@ -589,6 +589,7 @@ def _apply_handoff(
                     destination=venue,
                     baseline_seconds=int(drive.total_seconds()),
                     anchor=guard.ready_at,
+                    route_key=(guard.airport_point, venue),
                 )
             )
             continue

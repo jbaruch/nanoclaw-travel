@@ -219,7 +219,8 @@ def _build_departure(
         }
     )
     origin = resolved.address or planned.address
-    drive = route(origin, dest_point)
+    route_key = (origin, dest_point)
+    drive = route(*route_key)
     if drive is None or drive < timedelta(0):
         return None, f"departure {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
@@ -246,6 +247,7 @@ def _build_departure(
             anchor=anchor,
             timezone=leg.timezone,
             earliest_start=meeting.end if meeting else None,
+            route_key=route_key,
         ),
         None,
         False,
@@ -278,7 +280,8 @@ def _build_arrival(
     destination_label = _dest_label(planned)
     if destination is None:
         return None, f"arrival {leg_identity(leg)}: no destination (position_at unresolved)", True
-    drive = route(origin_point, destination)
+    route_key = (origin_point, destination)
+    drive = route(*route_key)
     if drive is None:
         return None, f"arrival {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
@@ -297,6 +300,7 @@ def _build_arrival(
             baseline_seconds=int(drive.total_seconds()),
             anchor=anchor,
             timezone=leg.timezone,
+            route_key=route_key,
         ),
         None,
         False,
@@ -483,10 +487,11 @@ def _build_transfer(
     assert leg.window_start is not None and leg.window_end is not None
     origin = _airport_place(leg.origin_airport)
     dest = _airport_place(leg.dest_airport)
-    drive = route(
+    route_key = (
         _airport_point(leg.origin_airport, airport_info),
         _airport_point(leg.dest_airport, airport_info),
     )
+    drive = route(*route_key)
     if drive is None:
         return None, f"transfer {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
@@ -506,6 +511,7 @@ def _build_transfer(
             window_end=leg.window_end,
             earliest_start=leg.window_start,
             timezone=leg.timezone,
+            route_key=route_key,
         ),
         None,
         False,
