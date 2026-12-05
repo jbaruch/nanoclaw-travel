@@ -2082,6 +2082,7 @@ def _run_sweep() -> dict:
         now=now,
     )
     payload["data"]["origin_sources"] = list(result.origin_sources)
+    payload["data"]["distance_matrix_attempts"] = maps.distance_matrix_attempts
     return payload
 
 
