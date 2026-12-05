@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.26 — 2026-12-05
+
+- Point Flight Assist OneCLI diagnostic at the host (#411)
+
 ## 0.3.25 — 2026-12-05
 
 - Avoid redundant Distance Matrix calls in Drive Engine (#408)
