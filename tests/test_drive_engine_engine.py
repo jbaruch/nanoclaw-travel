@@ -16,6 +16,8 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
 sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
@@ -129,7 +131,8 @@ def test_connection_chain_yields_only_ground_endpoints():
     assert len(result.plan.creates) == 2
 
 
-def test_round_trip_arrivals_use_first_lodging_and_return_home_on_trip_end_day():
+@pytest.mark.parametrize("trip_location", ["San Francisco, CA", None])
+def test_round_trip_arrivals_use_first_lodging_and_return_home_on_trip_end_day(trip_location):
     """The outbound arrival goes to the first hotel before check-in (#407).
 
     The Trip wrapper and last lodging remain active through the return date. The
@@ -165,7 +168,6 @@ def test_round_trip_arrivals_use_first_lodging_and_return_home_on_trip_end_day()
             "summary": "San Francisco",
             "start": "2020-07-12",
             "end": "2020-07-14",
-            "location": "San Francisco, CA",
         },
         {
             "type": "Flight",
@@ -187,6 +189,8 @@ def test_round_trip_arrivals_use_first_lodging_and_return_home_on_trip_end_day()
             "end": "2020-07-14T22:00:00Z",
         },
     ]
+    if trip_location is not None:
+        schedule[0]["location"] = trip_location
     result = build_reconcile_plan(
         flights=chain,
         airport_info=_us_info("BNA", "SFO"),
