@@ -1197,7 +1197,7 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
 
 
 @pytest.mark.parametrize("exact_alias", [True, False])
-def test_warm_sweep_routes_only_needed_attendance_and_trip_evidence(monkeypatch, tmp_path, exact_alias):
+def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_alias):
     import conference_attendance
     from conference_attendance import Attendance, AttendanceDay
 
