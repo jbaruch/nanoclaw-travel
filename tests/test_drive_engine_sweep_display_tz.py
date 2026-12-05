@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import sys
 import urllib.request
+from collections import Counter
 from datetime import UTC, datetime, timedelta, tzinfo
 from io import BytesIO
 from pathlib import Path
@@ -1020,7 +1021,7 @@ def test_attendance_v2_full_sweep_commute_outside_and_late_airport(monkeypatch, 
 
             def travel_time(self, origin, destination):
                 meters = {"Room 52A": 200, "300 Outside Street": 2200}[destination]
-                return type("TT", (), {"distance_meters": meters})()
+                return maps_client.TravelTime(60, 60, 1.0, meters, origin, destination, "google")
 
         monkeypatch.setattr(
             maps_client.MapsClient, "from_env", classmethod(lambda cls, **_: CampusMaps())
@@ -1091,6 +1092,108 @@ def test_attendance_v2_full_sweep_commute_outside_and_late_airport(monkeypatch, 
     second = reconcile_sweep._run_sweep()
     assert Calendar.mutations == before
     assert second["data"]["message"] is None
+
+
+@pytest.mark.parametrize("first_proximity", ["google", "failure", "tomtom"])
+def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
+    monkeypatch, tmp_path, first_proximity
+):
+    from conference_attendance import record_attendance
+
+    real_meetings = reconcile_sweep.meeting_desired_blocks
+    real_build = reconcile_sweep.build_plan
+    _stub_live_clients(monkeypatch, lambda: None, tmp_path)
+    monkeypatch.setattr(trip_origin, "home_airports", lambda: frozenset())
+    monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meetings)
+    monkeypatch.setattr(reconcile_sweep, "build_plan", real_build)
+
+    home, venue, office = "12 Example St", "100 Venue Street", "300 Outside Street"
+    outbound, returning = (venue, office), (office, venue)
+    record_attendance(
+        {
+            "schema_version": 2,
+            "id": "synthetic-occurrence",
+            "starts_on": "2026-09-11",
+            "ends_on": "2026-09-11",
+            "time_zone": "UTC",
+            "venue_locations": ["SyntheticConf"],
+            "venue_location": venue,
+            "days": [
+                {
+                    "date": "2026-09-11",
+                    "onsite_from": "14:00",
+                    "onsite_to": "21:00",
+                    "source": "owner",
+                    "source_ref": None,
+                }
+            ],
+        }
+    )
+    events = [
+        {
+            "id": "office",
+            "summary": "Client appointment",
+            "location": office,
+            "start": {"dateTime": "2026-09-11T16:00:00Z"},
+            "end": {"dateTime": "2026-09-11T17:00:00Z"},
+        }
+    ]
+    monkeypatch.setattr(_EmptyFetcher, "fetch_window", lambda self, **_: events)
+    fallback_calls = []
+
+    class Backup(maps_client.TomTomClient):
+        def travel_time(self, origin, destination):
+            fallback_calls.append((origin, destination))
+            return maps_client.TravelTime(250, 360, 1.44, 950, origin, destination, "tomtom")
+
+    # Reuse the underlying client deliberately. The memo must belong to the sweep.
+    backup = Backup("offline") if first_proximity == "tomtom" else None
+    client = maps_client.MapsClient("offline", tomtom=backup)
+    monkeypatch.setattr(maps_client.MapsClient, "from_env", classmethod(lambda cls, **_: client))
+    calls = []
+    traffic = {outbound: 480, returning: 660, (home, venue): 840, (venue, home): 960}
+
+    def google_response(url, timeout):
+        query = parse_qs(urlsplit(url).query)
+        assert query["departure_time"] == ["now"]
+        pair = (query["origins"][0], query["destinations"][0])
+        calls.append(pair)
+        if reject_proximity and pair == outbound and calls.count(outbound) == 1:
+            return {"status": "ZERO_RESULTS"}
+        element = {
+            "status": "OK",
+            "distance": {"value": 950},
+            "duration": {"value": 300},
+            "duration_in_traffic": {"value": traffic[pair]},
+        }
+        return {"status": "OK", "rows": [{"elements": [element]}]}
+
+    monkeypatch.setattr(maps_client, "_get_json", google_response)
+    plans = []
+    monkeypatch.setattr(
+        reconcile_sweep,
+        "finish_sweep",
+        lambda plan, *_, **_kw: plans.append(plan) or {"data": {}},
+    )
+
+    for sweep, seconds in enumerate((480, 600)):
+        traffic[outbound] = seconds
+        reject_proximity = sweep == 0 and first_proximity != "google"
+        calls.clear()
+        fallback_calls.clear()
+        reconcile_sweep._run_sweep()
+        expected = dict.fromkeys(traffic, 1)
+        if reject_proximity:
+            expected[outbound] = 2
+        assert Counter(calls) == expected
+        assert fallback_calls == ([outbound] if reject_proximity and backup is not None else [])
+        drives = {c.desired.kind: c.desired for c in plans[-1].creates}
+        drive = drives["meeting_outbound"]
+        assert (drive.origin, drive.destination) == outbound
+        assert drive.baseline_seconds == seconds
+        drive = drives["meeting_return"]
+        assert (drive.origin, drive.destination) == returning
+        assert drive.baseline_seconds == 660
 
 
 # --- talk-prep Prep window seam (#381) ---------------------------------------

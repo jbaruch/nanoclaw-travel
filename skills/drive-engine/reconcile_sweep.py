@@ -38,7 +38,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _BUNDLE_DIR = Path(__file__).resolve().parent
@@ -87,6 +87,9 @@ from reconcile import DesiredBlock, HeldLeg, ReconcilePlan, RouteAdmission  # no
 from shadow import plan_counts, render_plan  # noqa: E402
 from tripit_flights import flights_from_schedule  # noqa: E402
 from unplanned_notices import due_notices  # noqa: E402
+
+if TYPE_CHECKING:
+    from maps_client import MapsClient, TravelTime
 
 RouteFn = Callable[[str, str], "timedelta | None"]
 
@@ -140,6 +143,25 @@ _SWEEP_BYAIR_TIMEOUT_SECONDS = 6.0
 # resolves from the static-facts cache with no network call; inside it, the sweep
 # pays one `get_airport` to keep the departure-clearance buffer honest (#211).
 _DELAY_FRESHNESS_WINDOW = timedelta(hours=24)
+
+
+class _SweepMaps:
+    """Share successful Google estimates for exact directed inputs in one sweep."""
+
+    def __init__(self, maps: MapsClient):
+        self._maps = maps
+        self._google: dict[tuple[str, str], TravelTime] = {}
+
+    def travel_time(self, origin: str, destination: str) -> TravelTime:
+        key = (origin, destination)
+        if key in self._google:
+            return self._google[key]
+        estimate = self._maps.travel_time(origin, destination)
+        # A failure or fallback in one caller must not prevent the other's
+        # own Google attempt. Each caller still decides what evidence to admit.
+        if estimate.source == "google":
+            self._google[key] = estimate
+        return estimate
 
 
 def attendance_nearby(
@@ -1766,7 +1788,8 @@ def _run_sweep() -> dict:
     schedule = load_travel_schedule()
     home_airports = read_home_airports()
 
-    maps = MapsClient.from_env(timeout=_SWEEP_MAPS_TIMEOUT_SECONDS)
+    raw_maps = MapsClient.from_env(timeout=_SWEEP_MAPS_TIMEOUT_SECONDS)
+    maps = _SweepMaps(raw_maps)
     # One memoizing route closure for the whole sweep — meeting legs and airport
     # legs share it, so a repeated (origin, destination) pair costs one provider
     # round trip, not one per leg. Bounded by the maps client's per-call timeout,
@@ -2082,7 +2105,7 @@ def _run_sweep() -> dict:
         now=now,
     )
     payload["data"]["origin_sources"] = list(result.origin_sources)
-    payload["data"]["distance_matrix_attempts"] = maps.distance_matrix_attempts
+    payload["data"]["distance_matrix_attempts"] = raw_maps.distance_matrix_attempts
     return payload
 
 

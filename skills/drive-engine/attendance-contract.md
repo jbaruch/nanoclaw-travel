@@ -76,6 +76,9 @@ A Calendar meeting still needs its actual nonempty native ID and complete aware 
 
 Each venue/location pair is asked once per sweep; no persistent store exists. An unavailable distance emits a diagnostic and keeps exact-label behavior; it never proves on-site presence. Legacy row-1 semantics remain literal. Empty aliases still withdraw matching. Row 2 additionally needs the entire interval within one recorded window; an end exactly at its upper boundary is allowed. Overlapping matching occurrences or conflicting presence windows hold for owner repair.
 
+A successful Google estimate is shared with routing only within that sweep and
+only for the exact ordered inputs. Failures and fallback estimates are not shared.
+
 `attendance_source.py` supplies validated row-2 presence and occurrence scope to the sweep's one `Itinerary`, then produces daily commutes for the existing reconcile owner. Inside a window the planned position source is `attendance` at the canonical venue. Outside appointments can therefore start there even with a long gap. Return endpoints resolve at their actual end when version-2 attendance is present. Grounded on-site entries still suppress their own anchor legs; genuine venue-to-venue appointment bridges remain.
 
 Each recorded day supplies one outbound commute arriving at its lower boundary and, when a valid home/lodging base is still available, one return departing at its upper boundary. Unavailable base/route, unknown Calendar coverage, conflicting timed appointment or protected flight interval produces a retained-leg hold. No new Calendar writer, cadence or provider route exists. Blocks use occurrence/day identities and dedicated commute kinds; they never masquerade as native meeting IDs or offer a meeting skip for a synthetic identity.
