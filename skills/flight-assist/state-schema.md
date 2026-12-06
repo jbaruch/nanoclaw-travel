@@ -314,7 +314,7 @@ current verified owner's flight-assist state, only after the matching Host
 authority and protected airport enrollment allow it. Flight Assist remains the
 sole writer.
 
-- Read `active-flights.json` schema 8 and only the schema-8
+- Read `active-flights.json` schema 9 and only the schema-9
   `flight-<flight_id>.json` records named by its index. Require unique positive
   integer IDs, matching embedded flight IDs, and owner flight records for
   correlation. Other records do not count as owner flights.
