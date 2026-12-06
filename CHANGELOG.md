@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.33 — 2026-12-06
+
+- Verify retryable Maps failures are not cached within a sweep (#418)
+
 ## 0.3.32 — 2026-12-06
 
 - Avoid duplicate definitive no-route lookups within a drive sweep (#417)
