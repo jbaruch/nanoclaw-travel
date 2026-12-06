@@ -233,7 +233,7 @@ def test_home_metro_placeholder_routes_meeting_from_current_home(monkeypatch, tm
     assert returning.end == datetime(2026, 9, 11, 19, 40, tzinfo=UTC)
 
 
-def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch, tmp_path):
+def test_repeat_sweep_routes_only_changed_new_or_traffic_near_legs(monkeypatch, tmp_path):
     import tesla_planning
 
     real_meeting_blocks = reconcile_sweep.meeting_desired_blocks
@@ -268,6 +268,7 @@ def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch,
     events = [event]
     owned = []
     calls = []
+    departures = []
     plans = []
 
     def urlopen(request, *, timeout):
@@ -276,6 +277,7 @@ def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch,
         query = parse_qs(url.query)
         origin, dest = query["origins"][0], query["destinations"][0]
         calls.append((origin, dest))
+        departures.append(query.get("departure_time"))
         element = {"status": "OK", "duration": {"value": 1800}, "distance": {"value": 1000}}
         return BytesIO(json.dumps({"status": "OK", "rows": [{"elements": [element]}]}).encode())
 
@@ -313,6 +315,20 @@ def test_half_hour_repeat_admits_only_new_or_changed_meeting_routes(monkeypatch,
     assert calls == []
     assert plans[-1].is_noop
 
+    class InTrafficHorizon(_FrozenDatetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(hours=46)
+
+    monkeypatch.setattr(reconcile_sweep, "datetime", InTrafficHorizon)
+    calls.clear()
+    departures.clear()
+    assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 1
+    assert calls == [(home, "First venue")]
+    assert departures == [["now"]]
+
+    monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
+    calls.clear()
     events[:] = [meeting("one", "Moved venue", 48), meeting("two", "New venue", 72)]
     assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 4
     assert calls == [
