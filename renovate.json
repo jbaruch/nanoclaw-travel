@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Renovate is this repo's sole dependency scanner — the `dependency-management` Freshness renewal mechanism for every pin it can reach: github-actions and pip. It cannot reach `tessl.json` (Renovate has no Tessl datasource), so those pins renew on the cadence documented in README's 'Dev toolchain' section instead. Do NOT add .github/dependabot.yml alongside it: both scanners cover the same two managers (github-actions, pip via requirements-dev.txt), so every upstream release arrives as two PRs and each merge publishes a version. The Dependency Dashboard does not list the SHA-pinned jbaruch/coding-policy reusable publish workflow in .github/workflows/publish.yml. Update that pin manually unless Renovate coverage is verified.",
+  "description": "Renovate is this repo's sole dependency scanner — the `dependency-management` Freshness renewal mechanism for every pin it can reach: github-actions and pip. It cannot reach `tessl.json` (Renovate has no Tessl datasource), so those pins renew on the cadence documented in README's 'Dev toolchain' section instead. Do NOT add .github/dependabot.yml alongside it: both scanners cover the same two managers (github-actions, pip via requirements-dev.txt), so every upstream release arrives as two PRs and each merge publishes a version. The reusable publish workflow remains SHA-pinned. Its main branch comment lets Renovate track digest updates.",
   "extends": [
     "config:recommended"
   ],
