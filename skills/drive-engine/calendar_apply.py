@@ -54,9 +54,13 @@ _DRIVE_SUMMARY_PREFIX = "Drive: "
 _DRIVE_BLOCK_COLOR_ID = "6"
 
 # flight-assist ships GoogleCalendarError; resolve it cross-bundle for the caught type.
-_FA = Path("/home/node/.claude/skills/tessl__flight-assist")
+_SKILL = Path(__file__).absolute().parent
+_PREFIX = _SKILL.name.removesuffix("drive-engine")
+if _PREFIX not in ("", "tessl__", "acr__jbaruch__nanoclaw-travel__"):
+    raise FileNotFoundError("Unrecognized Travel skill installation")
+_FA = _SKILL.parent / f"{_PREFIX}flight-assist"
 if not _FA.is_dir():
-    _FA = _BUNDLE_DIR.parent / "flight-assist"
+    raise FileNotFoundError(f"Install flight-assist alongside drive-engine: {_FA}")
 if str(_FA) not in sys.path:
     sys.path.insert(0, str(_FA))
 

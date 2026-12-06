@@ -53,8 +53,6 @@ from types import ModuleType
 # module-level filesystem access, so a missing co-deployment surfaces
 # through the outer-boundary handler rather than via an import-time
 # crash.
-_FLIGHT_ASSIST_RUNTIME = Path("/home/node/.claude/skills/tessl__flight-assist")
-_FLIGHT_ASSIST_DEV = Path(__file__).resolve().parent.parent / "flight-assist"
 
 # Gate thresholds. Imminent-flight window matches the user-stated
 # requirement ("only that frequent when there are flights in the next
@@ -109,24 +107,19 @@ def _load_flight_assist() -> tuple[ModuleType, Path]:
     """Resolve and import the co-shipped flight-assist skill.
 
     Returns `(state_module, sync_tripit_path)`. Raises `FileNotFoundError`
-    when neither the runtime mount nor the dev-clone location holds the
-    skill — main()'s outer-boundary handler converts that into the
-    safe-shape wake payload. Idempotent: re-importing `state` is a
+    when the sibling skill in this installation is missing. The outer-boundary
+    handler converts that into the safe-shape wake payload. Idempotent: re-importing `state` is a
     cheap dict lookup in `sys.modules` after the first call, and
     repeated `sys.path.insert(0, ...)` of the same prefix is a no-op
     for module resolution (Python deduplicates by path during import).
     """
-    if _FLIGHT_ASSIST_RUNTIME.is_dir():
-        flight_assist_dir = _FLIGHT_ASSIST_RUNTIME
-    elif _FLIGHT_ASSIST_DEV.is_dir():
-        flight_assist_dir = _FLIGHT_ASSIST_DEV
-    else:
-        raise FileNotFoundError(
-            "sync-tripit precheck: cannot locate the co-shipped flight-assist skill at "
-            f"{_FLIGHT_ASSIST_RUNTIME} (runtime) or {_FLIGHT_ASSIST_DEV} (dev). Both skills "
-            "ship from the same plugin (jbaruch/nanoclaw-travel); if one is missing the "
-            "other can't function."
-        )
+    skill = Path(__file__).absolute().parent
+    prefix = skill.name.removesuffix("sync-tripit")
+    if prefix not in ("", "tessl__", "acr__jbaruch__nanoclaw-travel__"):
+        raise FileNotFoundError("Unrecognized Travel skill installation")
+    flight_assist_dir = skill.parent / f"{prefix}flight-assist"
+    if not flight_assist_dir.is_dir():
+        raise FileNotFoundError(f"Install flight-assist alongside sync-tripit: {flight_assist_dir}")
     sys.path.insert(0, str(flight_assist_dir))
     import state as state_module
 
