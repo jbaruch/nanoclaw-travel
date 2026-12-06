@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import shlex
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -74,7 +75,6 @@ from operator_tz import OperatorTz, read_operator_tz  # noqa: E402
 from state import StateError, read_flight_state  # noqa: E402
 
 # How an operator reruns this check by hand once the cause is fixed.
-_RERUN = "python3 /home/node/.claude/skills/tessl__flight-assist/scripts/day-before-calendar.py"
 
 
 def _emit(payload: dict) -> None:
@@ -93,7 +93,7 @@ def run(
     `client`, `operator_tz_reader` and `read_state` are injected so tests run
     without the gateway, the core reader, or on-disk state.
     """
-    rerun = f"{_RERUN} {flight_id}"
+    rerun = shlex.join(["python3", str(Path(__file__).absolute()), str(flight_id)])
     try:
         state = read_state(flight_id)
     except (StateError, OSError) as exc:

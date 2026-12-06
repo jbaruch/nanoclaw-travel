@@ -100,11 +100,17 @@ def _regular(path: Path, root: Path) -> Path:
 
 
 def provider_scripts() -> tuple[Path, Path]:
-    ops, charge = MOUNT / "tessl__tessie-ops/scripts", MOUNT / "tessl__tessie-charge/scripts"
-    root = MOUNT
+    owner = Path(__file__).absolute().parent
+    if owner.name == "acr__jbaruch__nanoclaw-travel__drive-engine":
+        root = owner.parent
+        prefix = "acr__jbaruch__nanoclaw-tesla__"
+    else:
+        root = MOUNT
+        prefix = "tessl__"
+    ops = root / f"{prefix}tessie-ops/scripts"
+    charge = root / f"{prefix}tessie-charge/scripts"
     if not (os.path.lexists(ops.parent) or os.path.lexists(charge.parent)):
         # Finite declared dependency path in this verified travel source clone.
-        owner = Path(__file__).absolute().parent
         if owner.name != "drive-engine" or owner.parent.name != "skills":
             raise PlanningUnavailable("Install both native Tesla provider skill mounts.")
         root = CLONE_PROVIDER

@@ -180,6 +180,23 @@ def test_linked_provider_target_refused_before_execution(tmp_path, monkeypatch):
         owner.provider_scripts()
 
 
+def test_acr_provider_uses_only_regular_same_channel_targets(tmp_path, monkeypatch):
+    mount = provider(tmp_path, monkeypatch)
+    own = mount / "acr__jbaruch__nanoclaw-travel__drive-engine"
+    monkeypatch.setattr(owner, "__file__", str(own / "tesla_planning.py"))
+    with pytest.raises(owner.PlanningUnavailable):
+        owner.provider_scripts()
+    for name in ("tessie-ops", "tessie-charge"):
+        (mount / f"tessl__{name}").rename(mount / f"acr__jbaruch__nanoclaw-tesla__{name}")
+    ops, charge = owner.provider_scripts()
+    assert ops == mount / "acr__jbaruch__nanoclaw-tesla__tessie-ops/scripts/tessie-read.py"
+    assert charge == mount / "acr__jbaruch__nanoclaw-tesla__tessie-charge/scripts/tessie-charge.py"
+    charge.unlink()
+    charge.symlink_to(ops)
+    with pytest.raises(owner.PlanningUnavailable):
+        owner.provider_scripts()
+
+
 def test_ambiguous_vehicle_refusal_does_not_select_another_vehicle(tmp_path, monkeypatch):
     provider(tmp_path, monkeypatch)
     calls = []

@@ -17,8 +17,10 @@ The declared `jbaruch/nanoclaw-tesla` dependency supplies two executable targets
   --distance-km NUMBER --departure ZONED_ISO`: schema-1 conditional measured-energy
   forecast. It grants no control. Never invoke its `poll` operation here.
 
-`tesla_planning.py` resolves only the fixed native `tessl__tessie-ops` and
-`tessl__tessie-charge` skill directories. A source clone may use only its declared
+`tesla_planning.py` resolves the fixed `tessie-ops` and `tessie-charge` skills
+from `jbaruch/nanoclaw-tesla` in the active install channel. ACR consumers use
+only the matching `acr__jbaruch__nanoclaw-tesla__` siblings. Tessl consumers
+use the fixed `tessl__` mounts. A source clone may use only its declared
 `.tessl/plugins/jbaruch/nanoclaw-tesla` installation with matching manifest identity.
 An installed prefixed consumer never uses the source-clone fallback, even when
 both native mounts are missing. Partial native mounts never fall back either. Complete named
