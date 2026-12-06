@@ -23,24 +23,7 @@ It ships the travel-domain Python modules that more than one skill depends on, s
 
 ## Consumer contract
 
-Resolve this bundle cross-bundle before importing — try the runtime mount, fall back to the dev-clone sibling, then `sys.path.insert` (the same pattern drive-engine's `fetch_events` uses to reach flight-assist's `google_calendar_client`):
-
-```python
-from pathlib import Path
-import sys
-
-_BUNDLE_DIR = Path(__file__).resolve().parent
-_TRAVEL_CORE = Path("/home/node/.claude/skills/tessl__travel-core")
-if not _TRAVEL_CORE.is_dir():
-    _TRAVEL_CORE = _BUNDLE_DIR.parent / "travel-core"
-if str(_TRAVEL_CORE) not in sys.path:
-    sys.path.insert(0, str(_TRAVEL_CORE))
-
-from trip_origin import resolve_anchor, resolve_effective_home  # noqa: E402
-from airport_lead import resolve_departure_clearance_minutes  # noqa: E402
-```
+Consumers import this bundle from the sibling skill in the same installation layout. Source checkouts use `travel-core`, Tessl uses `tessl__travel-core`, and ACR uses `acr__jbaruch__nanoclaw-travel__travel-core`. A missing sibling is an installation error, not a reason to import a different channel's copy. See `skills/check-travel-bookings/scripts/build-travel-db.py` for the two-level script example.
 
 - These modules are pure library code (no I/O beyond `trip_origin`'s schedule-file read and `operator_tz`'s reader spawn). Their behavior and tests are the source of truth; do not restate their thresholds or ladders in consumer skills — reference the module.
 - Tests live in `tests/test_itinerary.py`, `tests/test_trip_origin.py`, `tests/test_airport_lead.py`, `tests/test_trip_key.py`, `tests/test_lodging.py`, `tests/test_addresses.py`, and `tests/test_operator_tz.py`.
-
-A script one directory deeper (`skills/<name>/scripts/*.py`) walks up one more level for the dev-clone fallback: `Path(__file__).resolve().parent.parent` as `_BUNDLE_DIR`.
