@@ -1,7 +1,5 @@
 # jbaruch/nanoclaw-travel
 
-[![tessl](https://img.shields.io/endpoint?url=https%3A%2F%2Fapi.tessl.io%2Fv1%2Fbadges%2Fjbaruch%2Fnanoclaw-travel)](https://tessl.io/registry/jbaruch/nanoclaw-travel)
-
 Actionable travel assistance for NanoClaw — byAir-powered flight notifications, travel-booking gap checks, and nightly TripIt sync. Replaces generic "21 minutes to departure" reminders with alerts that change behavior. Powered by [byAir](https://byairapp.com/mcp/) for flight data and Google Maps Distance Matrix for traffic-aware time-to-leave, plus Geocoding for venue-radius matching.
 
 Per-chat overlay plugin. Install via NanoClaw's `containerConfig.additionalTiles` mechanism.
@@ -16,6 +14,14 @@ Per-chat overlay plugin. Install via NanoClaw's `containerConfig.additionalTiles
 6. **Arrival logistics** — ~15 min before landing: baggage carousel, Lyft estimate, lounge access if transit
 
 ## Installation
+
+For an ACR-managed checkout, install the package after its ACR release is published:
+
+```sh
+acr install github:jbaruch/nanoclaw-travel
+```
+
+NanoClaw deployments that still load Tessl overlays use the legacy installation below. Installing the ACR package does not switch a running overlay.
 
 ```
 tessl install jbaruch/nanoclaw-travel
