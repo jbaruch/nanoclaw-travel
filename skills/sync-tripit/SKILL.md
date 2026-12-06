@@ -3,6 +3,8 @@ name: sync-tripit
 description: "Adaptive scheduler for the TripIt/byAir refresh of active-flights.json. Precheck-gated to keep byAir polling responsive on flight days and idle between travel windows. Its precheck sends the sync's notices (tracked-flight changes, sync outage and recovery) through the host itself. Action: diagnose a failed precheck run. Use when active-flights.json isn't updating, byAir polling cadence isn't matching flight density, troubleshooting flight tracking / flight notifications / flight status updates / travel schedule refresh, or setting up flight-assist on a new install. The gate predicate and threshold constants live in skills/sync-tripit/precheck.py."
 cadence: "*/5 * * * *"
 # agentModel renewal: no scanner tracks this pin. Re-check it on each new Claude model release and bump it in its own PR.
+
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `FLIGHT_ASSIST_ROOT` is the co-installed flight-assist skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 agentModel: "claude-haiku-5-5"
 script: "precheck.py"
 precheck_timeout_ms: 120000
@@ -39,7 +41,7 @@ rm /workspace/state/flight-assist/<bad-file>.json
 
 **Missing flight-assist mount** — the precheck imports from the co-shipped `flight-assist` skill. If only `sync-tripit` is installed, the precheck raises `FileNotFoundError` at import. Verify:
 ```bash
-ls /home/node/.claude/skills/tessl__flight-assist/sync_tripit.py
+ls "${FLIGHT_ASSIST_ROOT}/sync_tripit.py"
 ```
 If absent, both skills must be reinstalled from the same plugin (`jbaruch/nanoclaw-travel`).
 

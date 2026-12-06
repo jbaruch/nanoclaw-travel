@@ -3,6 +3,8 @@ name: drive-engine
 description: The unified drive-block engine. Manages the travel-time / driving blocks on your primary calendar — drives to your flights, to your in-person meetings, and to a trip you drive to rather than fly. Use when the user asks about drive blocks, driving time, commute or travel-time blocks on their calendar, or drives to the airport, to a meeting, or to a hotel; when the operator replies to a drive notification to skip a meeting drive ('skip', 'skip 2 and 3'); when the operator says whether a trip is a drive or a flight ('drive', 'fly'); when the operator reports a drive block that looks wrong or missing; to configure EV stop-time planning from grounded vehicle/charging inputs; or to record confirmed conference-attendance day windows, grounded route addresses and exact venue labels from travel intake. Also runs on its own schedule.
 cadence: "*/30 * * * *"
 # agentModel renewal: no scanner tracks this pin. Re-check it on each new Claude model release and bump it in its own PR.
+
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 agentModel: "claude-haiku-5-5"
 script: "reconcile_sweep.py"
 ---
@@ -20,7 +22,7 @@ The cadence sweep activates no step. Its precheck renders the operator notice an
 Run this when the operator replies to a drive notification to skip one — "skip", "skip 1", "skip 2 and 3", "skip the Massage drive". Map each local index to the meeting NAME from the message you sent (index 1 = the first meeting listed); a bare "skip" refers to the single meeting just offered. Never surface an internal id — the operator only ever named the drive by its position or name. For each named meeting, invoke:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__drive-engine/skip_drive.py '{"summary": "<meeting name>"}'
+python3 "${TRAVEL_SKILL_ROOT}/skip_drive.py" '{"summary": "<meeting name>"}'
 ```
 
 The script deletes that meeting's drive blocks and records a skip so no future sweep recreates them. It always prints a JSON result on stdout; read it (do not treat a non-zero exit as "no result"):
@@ -36,7 +38,7 @@ Reply in one message. Finish here.
 Run this when the operator answers a drive-or-fly question the sweep asked about a trip with no flight booked — "drive", "fly", "we're driving", "I'll fly that one". Map the answer to the trip NAME from the message you sent; a bare "drive" or "fly" refers to the single trip just asked about. Never surface an internal key — the operator only ever saw the trip name. Invoke:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__drive-engine/answer_drive_or_fly.py '{"trip": "<trip name>", "answer": "drive"}'
+python3 "${TRAVEL_SKILL_ROOT}/answer_drive_or_fly.py" '{"trip": "<trip name>", "answer": "drive"}'
 ```
 
 `answer` is `drive` or `fly`, nothing else. The script records the answer so it outranks the drive time from then on and the question is not repeated. It always prints a JSON result on stdout; read it (do not treat a non-zero exit as "no result"):
@@ -66,7 +68,7 @@ skills/drive-engine/ev-planning-contract.md
 Resolve only owner-confirmed vehicle/driver selectors and charging evidence. Invoke its intake with one complete literal preference object:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__drive-engine/configure_ev.py '<complete schema-1 preference JSON from the contract>'
+python3 "${TRAVEL_SKILL_ROOT}/configure_ev.py" '<complete schema-1 preference JSON from the contract>'
 ```
 
 Exit 0 returns `{"schema_version":1,"recorded":true}`. Exit 1 returns `recorded:false` and a fixed stderr diagnostic; preserve the existing config and report the hold. Exit 2 has empty stdout for usage errors; correct the invocation. The intake records only planner preferences and preserves other config fields. It calls no provider, vehicle or calendar and grants no enrollment. Report its result. Finish here.

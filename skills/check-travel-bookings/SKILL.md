@@ -5,12 +5,14 @@ description: Checks upcoming trips for missing bookings (flights, hotels, accomm
 
 # Check Travel Bookings
 
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
+
 Process steps in order. Do not skip ahead. Run the script — do not implement the detection logic yourself.
 
 ## Step 1 — Run the booking-gap script
 
 ```bash
-python3 /home/node/.claude/skills/tessl__check-travel-bookings/scripts/check-travel-bookings.py
+python3 "${TRAVEL_SKILL_ROOT}/scripts/check-travel-bookings.py"
 ```
 
 The script outputs JSON:
@@ -32,16 +34,16 @@ The script outputs JSON:
 
 The "отель есть, рейса нет" issue is the mirror case — a hotel booked with nothing to get there on. It fires for a trip the drive engine has settled as a flight, and — worded as a question, naming the `drive` / `fly` reply words — for one whose drive-or-fly answer is still open. A trip the operator drives to has no transport booking by design and never raises it. Both verdicts are read from drive-engine's `drive-decisions.json` (`load_transport_gap_verdicts`; wordings in `TRANSPORT_GAP_ISSUE` / `TRANSPORT_GAP_ASK_ISSUE`; owner contract in `skills/drive-engine/state-schema.md`). Do not re-derive them — an absent or unreadable store means no such gap.
 
-Relay the issue verbatim. The operator's `drive` / `fly` reply is handled by `Skill(skill: "tessl__drive-engine")` Step 2; either answer clears the line. An expired verdict raises no gap.
+Relay the issue verbatim. The operator's `drive` / `fly` reply is handled by Step 2 of the co-installed drive engine, `acr__jbaruch__nanoclaw-travel__drive-engine` for ACR or `tessl__drive-engine` for Tessl; either answer clears the line. An expired verdict raises no gap.
 
-`/workspace/group/travel-db.json` is rebuilt nightly by `tessl__nightly-travel-sync` Step 4. Missing/unreadable/invalid DB → exit 1 with `{"error": "..."}` on stdout plus `check-travel-bookings: ...` on stderr. DB alerting is Step 4's responsibility. On non-zero exit, report error output and stop. On invalid JSON or missing fields, report the parse error with raw output.
+`/workspace/group/travel-db.json` is rebuilt nightly by Step 4 of the nightly travel sync. Missing/unreadable/invalid DB → exit 1 with `{"error": "..."}` on stdout plus `check-travel-bookings: ...` on stderr. DB alerting is Step 4's responsibility. On non-zero exit, report error output and stop. On invalid JSON or missing fields, report the parse error with raw output.
 
 Proceed immediately to Step 2.
 
 ## Step 2 — Run the hotel-location check
 
 ```bash
-python3 /home/node/.claude/skills/tessl__check-travel-bookings/scripts/check-lodging-locations.py
+python3 "${TRAVEL_SKILL_ROOT}/scripts/check-lodging-locations.py"
 ```
 
 The script outputs JSON:
@@ -90,11 +92,11 @@ Only run this step when Baruch snoozes or resolves a trip. Invoke the bundled mu
 
 ```bash
 # Snooze a trip until a future date
-python3 /home/node/.claude/skills/tessl__check-travel-bookings/scripts/update-travel-booking-state.py \
+python3 "${TRAVEL_SKILL_ROOT}/scripts/update-travel-booking-state.py" \
     --slug <slug> --action snooze --until YYYY-MM-DD
 
 # Resolve (remove the entry; next nightly rebuild reflects the booked state)
-python3 /home/node/.claude/skills/tessl__check-travel-bookings/scripts/update-travel-booking-state.py \
+python3 "${TRAVEL_SKILL_ROOT}/scripts/update-travel-booking-state.py" \
     --slug <slug> --action resolve
 ```
 
