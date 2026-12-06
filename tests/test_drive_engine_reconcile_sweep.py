@@ -15,6 +15,7 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -484,6 +485,114 @@ def test_make_route_caches_failure_as_none():
     assert route("home", "STN airport") is None
     assert route("home", "STN airport") is None
     assert maps.calls == [("home", "STN airport")]  # failure not re-attempted
+
+
+@pytest.mark.parametrize("attendance_first", [True, False], ids=["attendance-first", "route-first"])
+@pytest.mark.parametrize(
+    "backup_status", [None, "TOMTOM_GEOCODE_ZERO_RESULTS", "TOMTOM_ZERO_RESULTS"]
+)
+def test_definitive_failure_is_shared_by_both_sweep_callers(
+    monkeypatch, attendance_first, backup_status
+):
+    import maps_client
+    from conference_attendance import Attendance, AttendanceDay
+
+    pair = ("100 Venue Street", "300 Outside Street")
+    row = Attendance(
+        id="conference",
+        starts_on="2020-07-10",
+        ends_on="2020-07-10",
+        time_zone="UTC",
+        venue_locations=("Main Hall",),
+        schema_version=2,
+        venue_location=pair[0],
+        days=(AttendanceDay("2020-07-10", "14:00", "20:00", "owner", None),),
+    )
+    event = {
+        "id": "appointment",
+        "location": pair[1],
+        "start": {"dateTime": "2020-07-10T16:00:00Z"},
+        "end": {"dateTime": "2020-07-10T17:00:00Z"},
+    }
+    calls = []
+    backup_calls = []
+
+    class Backup(maps_client.TomTomClient):
+        def travel_time(self, origin, destination):
+            backup_calls.append((origin, destination))
+            raise MapsError(backup_status, "No TomTom result")
+
+    def failed_matrix(url, _timeout):
+        parsed = urlsplit(url)
+        assert parsed.path == "/maps/api/distancematrix/json"
+        query = parse_qs(parsed.query)
+        calls.append((query["origins"][0], query["destinations"][0]))
+        return {"status": "OK", "rows": [{"elements": [{"status": "ZERO_RESULTS"}]}]}
+
+    monkeypatch.setattr(maps_client, "_get_json", failed_matrix)
+    backup = Backup("offline") if backup_status else None
+    raw_maps = maps_client.MapsClient("offline", tomtom=backup)
+    maps = reconcile_sweep._SweepMaps(raw_maps)
+    route = make_route(maps)
+
+    def check_attendance():
+        events = [event, {**event, "id": "second-appointment"}]
+        assert reconcile_sweep.attendance_nearby(events, [row], maps, 1000) == frozenset()
+
+    def check_route():
+        assert route(*pair) is None
+        assert route(*pair) is None
+
+    checks = (check_attendance, check_route)
+    first, second = checks if attendance_first else checks[::-1]
+    first()
+    assert calls == [pair]
+    second()
+    assert calls == [pair]
+    assert raw_maps.distance_matrix_attempts == 1
+    assert backup_calls == ([pair] if backup else [])
+
+    reverse = pair[::-1]
+    assert route(*reverse) is None
+    assert make_route(reconcile_sweep._SweepMaps(raw_maps))(*pair) is None
+    assert calls == [pair, reverse, pair]
+    assert backup_calls == (calls if backup else [])
+    assert raw_maps.distance_matrix_attempts == 3
+
+
+@pytest.mark.parametrize(
+    ("google_transient", "backup_transient"), [(True, False), (False, True), (True, True)]
+)
+def test_sweep_maps_mixed_failures_can_recover(monkeypatch, google_transient, backup_transient):
+    import maps_client
+
+    calls = []
+
+    def matrix(_url, _timeout):
+        calls.append("google")
+        if len(calls) == 1:
+            if google_transient:
+                raise URLError(TimeoutError("Google timed out"))
+            element = {"status": "ZERO_RESULTS"}
+        else:
+            element = {"status": "OK", "duration": {"value": 300}, "distance": {"value": 950}}
+        return {"status": "OK", "rows": [{"elements": [element]}]}
+
+    class Backup(maps_client.TomTomClient):
+        def travel_time(self, origin, destination):
+            calls.append("tomtom")
+            if backup_transient:
+                raise URLError(TimeoutError("TomTom timed out"))
+            raise MapsError("TOMTOM_ZERO_RESULTS", "No TomTom route")
+
+    monkeypatch.setattr(maps_client, "_get_json", matrix)
+    client = maps_client.MapsClient("offline", tomtom=Backup("offline"))
+    maps = reconcile_sweep._SweepMaps(client)
+    pair = ("100 Venue Street", "300 Outside Street")
+    assert make_route(maps)(*pair) is None
+    assert make_route(maps)(*pair) == timedelta(seconds=300)
+    assert calls == ["google", "tomtom", "google"]
+    assert client.distance_matrix_attempts == 2
 
 
 # --- airport resolution: static cache + near-term delay refresh (#211) -------

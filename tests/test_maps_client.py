@@ -367,17 +367,20 @@ def test_tomtom_no_free_flow_baseline_sets_in_traffic_none(tomtom):
     assert result.traffic_factor == 1.0
 
 
-def test_tomtom_geocode_zero_results_raises(tomtom):
-    empty = _FakeResponse(json.dumps({"results": []}).encode())
+@pytest.mark.parametrize("payload", [{"results": []}, {}])
+def test_tomtom_geocode_zero_results_raises(tomtom, payload):
+    empty = _FakeResponse(json.dumps(payload).encode())
     fake = _tomtom_dispatch(geocode=empty)
     with patch("urllib.request.urlopen", side_effect=fake):
         with pytest.raises(MapsError) as exc_info:
             tomtom.travel_time(origin="nowhere", destination="BNA")
     assert exc_info.value.status == "TOMTOM_GEOCODE_ZERO_RESULTS"
+    assert exc_info.value.definitive_no_route is ("results" in payload)
 
 
-def test_tomtom_no_route_raises(tomtom):
-    no_route = _FakeResponse(json.dumps({"routes": []}).encode())
+@pytest.mark.parametrize("payload", [{"routes": []}, {}])
+def test_tomtom_no_route_raises(tomtom, payload):
+    no_route = _FakeResponse(json.dumps(payload).encode())
     fake = _tomtom_dispatch(
         geocode=_tomtom_geocode_response(),
         route=no_route,
@@ -386,6 +389,7 @@ def test_tomtom_no_route_raises(tomtom):
         with pytest.raises(MapsError) as exc_info:
             tomtom.travel_time(origin="home", destination="island")
     assert exc_info.value.status == "TOMTOM_ZERO_RESULTS"
+    assert exc_info.value.definitive_no_route is ("routes" in payload)
 
 
 def test_tomtom_rejects_empty_origin(tomtom):
