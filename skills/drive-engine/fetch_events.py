@@ -41,25 +41,23 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-_BUNDLE_DIR = Path(__file__).resolve().parent
-_FLIGHT_ASSIST_RUNTIME = Path("/home/node/.claude/skills/tessl__flight-assist")
-_FLIGHT_ASSIST_DEV = _BUNDLE_DIR.parent / "flight-assist"
-
 
 def _flight_assist_dir() -> Path:
-    if _FLIGHT_ASSIST_RUNTIME.is_dir():
-        return _FLIGHT_ASSIST_RUNTIME
-    if _FLIGHT_ASSIST_DEV.is_dir():
-        return _FLIGHT_ASSIST_DEV
-    raise FileNotFoundError(
-        "drive-engine fetch_events: cannot locate the co-shipped flight-assist skill at "
-        f"{_FLIGHT_ASSIST_RUNTIME} (runtime) or {_FLIGHT_ASSIST_DEV} (dev) — "
-        "google_calendar_client ships there; both skills are part of jbaruch/nanoclaw-travel"
-    )
+    skill = Path(__file__).absolute().parent
+    prefix = skill.name.removesuffix("drive-engine")
+    if prefix not in ("", "tessl__", "acr__jbaruch__nanoclaw-travel__"):
+        raise FileNotFoundError("Unrecognized Travel skill installation")
+    flight_assist_dir = skill.parent / f"{prefix}flight-assist"
+    if not flight_assist_dir.is_dir():
+        raise FileNotFoundError(
+            f"Install flight-assist alongside drive-engine: {flight_assist_dir}"
+        )
+    return flight_assist_dir
 
 
-if str(_flight_assist_dir()) not in sys.path:
-    sys.path.insert(0, str(_flight_assist_dir()))
+_FLIGHT_ASSIST = _flight_assist_dir()
+if str(_FLIGHT_ASSIST) not in sys.path:
+    sys.path.insert(0, str(_FLIGHT_ASSIST))
 
 from google_calendar_client import (  # noqa: E402
     GoogleCalendarClient,

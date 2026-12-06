@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.36 — 2026-12-06
+
+- Publish the existing travel skills and rules to ACR alongside Tessl.
+
 ## 0.3.35 — 2026-12-06
 
 - Cover selective rerouting when a meeting nears departure (#420)

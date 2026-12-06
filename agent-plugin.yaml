@@ -1,0 +1,44 @@
+schemaVersion: 1
+name: jbaruch/nanoclaw-travel
+version: 0.3.36
+description: 'Travel assistant for NanoClaw: byAir flight notifications (delay, gate,
+  connection risk, inbound aircraft delay, time-to-leave, arrival logistics), traffic-aware
+  drive planning for in-person meetings (auto drive blocks + leave-by traffic rechecks),
+  travel-booking gap checks, and nightly TripIt sync. Per-chat overlay plugin.'
+source:
+  repository: https://github.com/jbaruch/nanoclaw-travel
+  tesslIdentity: jbaruch/nanoclaw-travel
+artifacts:
+  rules:
+    - id: ev-drive-planning
+      path: rules/ev-drive-planning.md
+      activation:
+        mode: paths
+        paths:
+          - skills/drive-engine/**
+          - skills/flight-assist/ev_preferences.py
+    - id: flight-data-locality
+      path: rules/flight-data-locality.md
+      activation:
+        mode: always
+    - id: travel-schedule-contract
+      path: rules/travel-schedule-contract.md
+      activation:
+        mode: paths
+        paths:
+          - skills/ask-my-data/**
+  skills:
+    - id: check-travel-bookings
+      path: skills/check-travel-bookings
+    - id: drive-engine
+      path: skills/drive-engine
+    - id: expertflyer
+      path: skills/expertflyer
+    - id: flight-assist
+      path: skills/flight-assist
+    - id: nightly-travel-sync
+      path: skills/nightly-travel-sync
+    - id: sync-tripit
+      path: skills/sync-tripit
+    - id: travel-core
+      path: skills/travel-core

@@ -27,7 +27,7 @@ fires when the schedule goes stale (>7 days).
 Cross-tile dependency
 ---------------------
 The four helpers below are owned and tested by `nanoclaw-admin`'s heartbeat
-skill and consumed over the co-loaded `tessl__heartbeat` mount — the same way
+skill and consumed from the co-loaded Admin skill in the same channel — the same way
 `nanoclaw-orders`' `fetch-order-emails.py` consumes them. Unlike the calendar
 client (which stays self-contained in this plugin, because travel owns its
 per-service clients), Gmail is not travel's domain: re-implementing RFC822 MIME
@@ -114,6 +114,7 @@ import json
 import os
 import sys
 import urllib.error
+from pathlib import Path
 from typing import NamedTuple
 
 # Shared helpers owned by nanoclaw-admin's heartbeat skill, consumed over the
@@ -171,9 +172,14 @@ _CALL_ERRORS = (urllib.error.URLError, OSError, json.JSONDecodeError)
 
 
 def _heartbeat_scripts_dir() -> str:
-    """Where the shared heartbeat helpers live: the tile mount in the
-    container, or the `NANOCLAW_HEARTBEAT_SCRIPTS` override."""
-    return os.environ.get(_HEARTBEAT_SCRIPTS_VAR) or _HEARTBEAT_MOUNT
+    """Resolve the co-installed Admin heartbeat helpers without cross-channel fallback."""
+    override = os.environ.get(_HEARTBEAT_SCRIPTS_VAR)
+    if override:
+        return override
+    own_skill = Path(__file__).absolute().parents[1]
+    if own_skill.name == "acr__jbaruch__nanoclaw-travel__nightly-travel-sync":
+        return str(own_skill.parent / "acr__jbaruch__nanoclaw-admin__heartbeat" / "scripts")
+    return _HEARTBEAT_MOUNT
 
 
 def _load_module(modname: str, filename: str):
@@ -284,7 +290,7 @@ def main(argv: list[str]) -> int:
     except (FileNotFoundError, PermissionError, ImportError, OSError, SyntaxError) as exc:
         sys.stderr.write(
             f"fetch-tripit-emails: shared Gmail helper unavailable ({exc}) — expected under "
-            f"{_heartbeat_scripts_dir()} (the co-loaded tessl__heartbeat mount, or "
+            f"{_heartbeat_scripts_dir()} (the co-loaded Admin heartbeat skill, or "
             f"${_HEARTBEAT_SCRIPTS_VAR}). Refusing to fetch without the sanitizer: raw email "
             f"text must never reach the agent. Check that nanoclaw-admin is co-loaded in this "
             f"chat's additionalTiles.\n"

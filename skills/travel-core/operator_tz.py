@@ -43,9 +43,16 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-# The NanoClaw runtime mounts every `tessl__*` skill under this prefix; core's
-# `current-tz` skill is installed in every tier (nanoclaw-travel 0.2.130).
-CORE_READER_PATH = Path("/home/node/.claude/skills/tessl__current-tz/scripts/read-current-tz.py")
+
+def _core_reader_path(skill_dir: Path) -> Path:
+    if skill_dir.name == "acr__jbaruch__nanoclaw-travel__travel-core":
+        return (
+            skill_dir.parent / "acr__jbaruch__nanoclaw-core__current-tz/scripts/read-current-tz.py"
+        )
+    return Path("/home/node/.claude/skills/tessl__current-tz/scripts/read-current-tz.py")
+
+
+CORE_READER_PATH = _core_reader_path(Path(__file__).absolute().parent)
 
 # The reader does one local sqlite read; anything slower is a hung process, and
 # both consumers run under a host precheck kill budget.

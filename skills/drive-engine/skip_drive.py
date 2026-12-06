@@ -54,8 +54,13 @@ _DRIVE_SUMMARY_PREFIX = "Drive: "
 
 
 def _on_path(name: str) -> None:
-    runtime = Path(f"/home/node/.claude/skills/tessl__{name}")
-    target = runtime if runtime.is_dir() else _BUNDLE_DIR.parent / name
+    skill = Path(__file__).absolute().parent
+    prefix = skill.name.removesuffix("drive-engine")
+    if prefix not in ("", "tessl__", "acr__jbaruch__nanoclaw-travel__"):
+        raise ImportError("Unrecognized Travel skill installation")
+    target = skill.parent / f"{prefix}{name}"
+    if not target.is_dir():
+        raise ImportError(f"Install {name} alongside drive-engine in the same channel")
     if str(target) not in sys.path:
         sys.path.insert(0, str(target))
 

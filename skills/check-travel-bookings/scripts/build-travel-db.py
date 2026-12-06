@@ -56,14 +56,14 @@ import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-# travel-core hosts the canonical trip key so the DB's slugs and the drive
-# engine's per-trip verdicts agree. Runtime mount first, dev-clone sibling
-# fallback for CI (the cross-bundle pattern in travel-core's SKILL.md; this
-# script sits one level deeper, under `scripts/`).
-_BUNDLE_DIR = Path(__file__).resolve().parent.parent
-_TRAVEL_CORE = Path("/home/node/.claude/skills/tessl__travel-core")
+# Import travel-core from the same source or installation layout.
+_SKILL_DIR = Path(__file__).absolute().parents[1]
+_SKILL_PREFIX = _SKILL_DIR.name.removesuffix("check-travel-bookings")
+if _SKILL_PREFIX not in ("", "tessl__", "acr__jbaruch__nanoclaw-travel__"):
+    raise ImportError("Unrecognized Travel skill installation")
+_TRAVEL_CORE = _SKILL_DIR.parent / f"{_SKILL_PREFIX}travel-core"
 if not _TRAVEL_CORE.is_dir():
-    _TRAVEL_CORE = _BUNDLE_DIR.parent / "travel-core"
+    raise ImportError("Install travel-core alongside this skill in the same channel")
 if str(_TRAVEL_CORE) not in sys.path:
     sys.path.insert(0, str(_TRAVEL_CORE))
 

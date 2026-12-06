@@ -10,8 +10,8 @@ only thing this module executes.
 
 Contract (the consumer side of talk-prep's `calendar-contract.md`):
 
-- **Path.** Only the fixed native mount `READER` =
-  `/home/node/.claude/skills/tessl__talk-prep/scripts/talk-prep.py`. Every path
+- **Path.** Only the fixed native `READER` in the active install channel.
+  It is the Admin `talk-prep` skill's `scripts/talk-prep.py`. Every path
   component from the skills mount down must be a real directory and the script a
   regular file; a symlink anywhere refuses the install. No environment variable
   or dev-clone fallback can redirect which executable runs (nanoclaw-admin is
@@ -31,7 +31,7 @@ Contract (the consumer side of talk-prep's `calendar-contract.md`):
 
 Three install outcomes:
 
-1. **Not installed** — no `tessl__talk-prep` entry in the mount at all. Talks
+1. **Not installed** — no matching Admin `talk-prep` entry in the active mount. Talks
    keep the talk-start target; one fixed stderr diagnostic per sweep.
 2. **Installed** — every lookup is one fresh reader call, memoized per talk ID
    within the sweep and run sequentially. Nothing is persisted.
@@ -69,8 +69,13 @@ if str(_BUNDLE_DIR) not in sys.path:
 
 from block_codec import event_bounds  # noqa: E402
 
-MOUNT = Path("/home/node/.claude/skills")
-SKILL_DIR = "tessl__talk-prep"
+_OWN_SKILL = Path(__file__).absolute().parent
+if _OWN_SKILL.name == "acr__jbaruch__nanoclaw-travel__drive-engine":
+    MOUNT = _OWN_SKILL.parent
+    SKILL_DIR = "acr__jbaruch__nanoclaw-admin__talk-prep"
+else:
+    MOUNT = Path("/home/node/.claude/skills")
+    SKILL_DIR = "tessl__talk-prep"
 READER_PARTS = (SKILL_DIR, "scripts", "talk-prep.py")
 READER = MOUNT.joinpath(*READER_PARTS)
 MAX_OUTPUT = 64 * 1024
@@ -82,7 +87,7 @@ ARRIVING_DIRECTIONS = frozenset({"outbound", "bridge"})
 
 NOT_INSTALLED = (
     "[drive-engine] talk-prep is not installed in this chat (no native "
-    "tessl__talk-prep mount): talk drives keep the talk-start arrival target."
+    "Admin talk-prep mount): talk drives keep the talk-start arrival target."
 )
 
 

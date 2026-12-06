@@ -29,6 +29,7 @@ from operator_tz import (  # noqa: E402
     CORE_READER_PATH,
     READER_TIMEOUT_SECONDS,
     OperatorTz,
+    _core_reader_path,
     read_operator_tz,
 )
 
@@ -126,6 +127,12 @@ def test_missing_reader_is_unavailable_without_spawning(tmp_path, capsys):
     err = capsys.readouterr().err
     assert str(absent) in err
     assert "jbaruch/nanoclaw-core" in err
+
+
+def test_acr_clock_uses_only_the_declared_core_provider(tmp_path):
+    root = tmp_path / "acr__jbaruch__nanoclaw-travel__travel-core"
+    expected = tmp_path / "acr__jbaruch__nanoclaw-core__current-tz/scripts/read-current-tz.py"
+    assert _core_reader_path(root) == expected
 
 
 def test_default_reader_is_the_runtime_mount():

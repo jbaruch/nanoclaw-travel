@@ -3,6 +3,7 @@ name: flight-assist
 description: Flight assist for tracked flights. Its precheck polls byAir every 2 minutes, sends templated flight notices (delay, gate change, cancellation, boarding, connection risk, inbound delay, time to leave, baggage carousel, day-before check, arrival logistics) through the host itself, and reconciles the managed calendar events. The model is never woken for a notice. Use to configure or diagnose the plugin — 'diagnose flight-assist', 'set flight-assist home base', 'configure flight-assist', 'why didn't I get a flight notice'.
 cadence: "*/2 * * * *"
 # agentModel renewal: no scanner tracks this pin. Re-check it on each new Claude model release and bump it in its own PR.
+
 agentModel: "claude-haiku-5-5"
 script: "precheck.py"
 precheck_timeout_ms: 75000
@@ -11,6 +12,8 @@ precheck_timeout_ms: 75000
 # Flight Assist
 
 This skill is an action router — pick the step that matches the user's intent and execute only that step. Do not run other steps; do not parallelize.
+
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 
 Available actions:
 - Diagnose env (verify byAir + Google Maps credentials)
@@ -23,10 +26,10 @@ skill. Missing or unreadable content stops that composition.
 
 ## Step 1 — Diagnose env
 
-Run the env-presence check (`scripts/check-env.py` relative to this skill; the NanoClaw runtime mounts every `tessl__*` skill at `/home/node/.claude/skills/tessl__<skill-name>/`, so the absolute path the agent must literally invoke is):
+Run the co-shipped env-presence check:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__flight-assist/scripts/check-env.py
+python3 "${TRAVEL_SKILL_ROOT}/scripts/check-env.py"
 ```
 
 The script reads `BYAIR_MCP_URL` and `GOOGLE_MAPS_API_KEY`, prints single-line JSON on stdout, exits 0.
@@ -44,7 +47,7 @@ Finish here.
 When the user provides their home address (e.g., "set my home base to 1 Infinite Loop, Cupertino, CA"), persist it to the plugin-wide config with `set-home-base.py`. The precheck resolves the routing origin through `state.py:resolve_live_origin` and `trip_origin.py:resolve_effective_home`. The configured home is not an override.
 
 ```bash
-python3 /home/node/.claude/skills/tessl__flight-assist/scripts/set-home-base.py "<address from user>"
+python3 "${TRAVEL_SKILL_ROOT}/scripts/set-home-base.py" "<address from user>"
 ```
 
 The script writes the address to `/workspace/state/flight-assist/config.json` (atomic, idempotent), preserves any other config keys, and prints `{"home_address": "..."}` to stdout. Exit 0 on success, exit 2 on usage/validation failure.
@@ -60,7 +63,7 @@ Match the reason and integer `data.events[].flight_id` using the [event payload 
 To see a candidate's current state, substitute the integer ID:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__flight-assist/scripts/get-flight-state.py <flight_id>
+python3 "${TRAVEL_SKILL_ROOT}/scripts/get-flight-state.py" <flight_id>
 ```
 
 Parse stdout even on exit 0. A JSON `error` means no state exists for that ID. Exit 2 reports usage or an invalid ID on stderr, so correct the argument. Other failures are state-read failures to report, not proof that the flight is missing.
@@ -70,7 +73,7 @@ For delivery, match `notification_id` against `send_failed` in the operator-supp
 Check the logged `reconcile` status first. Run the following only if the operator asks to apply reconciliation again. It can write Calendar and flight state and has no dry-run flag:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__flight-assist/scripts/reconcile.py
+python3 "${TRAVEL_SKILL_ROOT}/scripts/reconcile.py"
 ```
 
 Parse stdout and check the exit status. Exit 0 with `no_calendar` or `no_flights` means no Calendar operations were applied. With `ok`, report any entries in `failed` even though the process exited 0. Exit 1 with `status: error` identifies `gateway` (OneCLI did not authenticate), `tier` (Google access is restricted), or `state` (unreadable on-disk state). If no summary is available, report the failure from stderr.

@@ -9,7 +9,7 @@ Select a stable owner-grounded occurrence ID, actual dates, IANA zone, exact Cal
 For each occurrence needing hours, ask the owner which input to use: **«По расписанию»**, **«Только мои слоты»**, **«Свои часы»**. Obtain the fixed button row from the owner utility:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__drive-engine/record_attendance.py --choices
+python3 "${TRAVEL_SKILL_ROOT}/record_attendance.py" --choices
 ```
 
 Exit 0 returns `{schema_version:1,kind:"attendance_choices",buttons:[...]}` without reading or writing attendance state. Send the question about that actual occurrence with the returned `buttons` through the existing Main owner-answer message tool. Its normal `owner.answer.v1` callback binds the actual owner's answer to the question. A typed reply to the same question is also usable. Do not manufacture a reply, use another chat's answer or treat a default as consent. If the reply context is missing, retrieve the actual question before recording.
@@ -21,7 +21,7 @@ For schedule choice, read the actual conference schedule and cite its reference 
 Invoke the same co-shipped owner with no arguments, supplying the grounded envelope on process stdin:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__drive-engine/record_attendance.py
+python3 "${TRAVEL_SKILL_ROOT}/record_attendance.py"
 ```
 
 Checkout equivalent: `python3 skills/drive-engine/record_attendance.py`. The new intake is one schema-2 envelope with exactly one explicitly versioned row:

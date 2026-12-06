@@ -14,9 +14,13 @@ import os
 import sys
 from pathlib import Path
 
-_FA = Path("/home/node/.claude/skills/tessl__flight-assist")
+_SKILL = Path(__file__).absolute().parent
+_PREFIX = _SKILL.name.removesuffix("drive-engine")
+if _PREFIX not in ("", "tessl__", "acr__jbaruch__nanoclaw-travel__"):
+    raise FileNotFoundError("Unrecognized Travel skill installation")
+_FA = _SKILL.parent / f"{_PREFIX}flight-assist"
 if not _FA.is_dir():
-    _FA = Path(__file__).resolve().parent.parent / "flight-assist"
+    raise FileNotFoundError(f"Install flight-assist alongside drive-engine: {_FA}")
 if str(_FA) not in sys.path:
     sys.path.insert(0, str(_FA))
 

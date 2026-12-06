@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import shlex
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -51,11 +52,14 @@ _BUNDLE_DIR = Path(__file__).resolve().parent.parent
 if str(_BUNDLE_DIR) not in sys.path:
     sys.path.insert(0, str(_BUNDLE_DIR))
 
-# operator_tz ships in the co-located travel-core bundle: runtime mount first,
-# dev-clone sibling for CI (travel-core SKILL.md consumer contract).
-_TRAVEL_CORE = Path("/home/node/.claude/skills/tessl__travel-core")
+# Import travel-core from the same source or installation layout.
+_SKILL_DIR = Path(__file__).absolute().parents[1]
+_SKILL_PREFIX = _SKILL_DIR.name.removesuffix("flight-assist")
+if _SKILL_PREFIX not in ("", "tessl__", "acr__jbaruch__nanoclaw-travel__"):
+    raise ImportError("Unrecognized Travel skill installation")
+_TRAVEL_CORE = _SKILL_DIR.parent / f"{_SKILL_PREFIX}travel-core"
 if not _TRAVEL_CORE.is_dir():
-    _TRAVEL_CORE = _BUNDLE_DIR.parent / "travel-core"
+    raise ImportError("Install travel-core alongside this skill in the same channel")
 if str(_TRAVEL_CORE) not in sys.path:
     sys.path.insert(0, str(_TRAVEL_CORE))
 
@@ -71,7 +75,6 @@ from operator_tz import OperatorTz, read_operator_tz  # noqa: E402
 from state import StateError, read_flight_state  # noqa: E402
 
 # How an operator reruns this check by hand once the cause is fixed.
-_RERUN = "python3 /home/node/.claude/skills/tessl__flight-assist/scripts/day-before-calendar.py"
 
 
 def _emit(payload: dict) -> None:
@@ -90,7 +93,7 @@ def run(
     `client`, `operator_tz_reader` and `read_state` are injected so tests run
     without the gateway, the core reader, or on-disk state.
     """
-    rerun = f"{_RERUN} {flight_id}"
+    rerun = shlex.join(["python3", str(Path(__file__).absolute()), str(flight_id)])
     try:
         state = read_state(flight_id)
     except (StateError, OSError) as exc:

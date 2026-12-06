@@ -7,6 +7,8 @@ description: Check seat availability or fare-class (upgrade) inventory on a flig
 
 This skill is an action router — pick the step that matches the operator's intent and execute only that step. Do not run other steps; do not parallelize.
 
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
+
 Every alert request is **check first, alert only if absent**. An alert for something already bookable is worse than useless: it delays the booking while the operator waits for an email describing space they could have taken on the spot. Report the check result either way, so it is visible why no alert was set. Only skip the check when the operator explicitly says to set the alert regardless.
 
 The browser automation, the ExpertFlyer credential and the session live in the `jbaruch/expertflyer-api` service. This container holds none of them — every step below is one HTTP call through `skills/expertflyer/scripts/expertflyer.py`, which reads `EXPERTFLYER_API_URL` and `EXPERTFLYER_API_TOKEN`.
@@ -16,7 +18,7 @@ The browser automation, the ExpertFlyer credential and the session live in the `
 For "is there Z on KL642", "can I use an upgrade certificate", "check business availability".
 
 ```bash
-python3 /home/node/.claude/skills/tessl__expertflyer/scripts/expertflyer.py fare-class \
+python3 "${TRAVEL_SKILL_ROOT}/scripts/expertflyer.py" fare-class \
     --origin JFK --destination AMS --date 2026-08-31 \
     --airline KL --flight 642 --class Z
 ```
@@ -34,7 +36,7 @@ Finish here unless the operator accepts the alert.
 For "is there a non-middle seat in Comfort+ on DL2957", "any window left in premium economy".
 
 ```bash
-python3 /home/node/.claude/skills/tessl__expertflyer/scripts/expertflyer.py seats \
+python3 "${TRAVEL_SKILL_ROOT}/scripts/expertflyer.py" seats \
     --airline DL --flight 2957 --date 2026-08-11 \
     --cabin "comfort+" --want non-middle
 ```
@@ -68,7 +70,7 @@ For "is 21F the best I can do on DL2957".
 Step 2 answers what is open. It does not answer whether any of it beats the seat already assigned, and those are different questions. This one runs the comparison in the script, so no seat is judged by eye.
 
 ```bash
-python3 /home/node/.claude/skills/tessl__expertflyer/scripts/expertflyer.py assess \
+python3 "${TRAVEL_SKILL_ROOT}/scripts/expertflyer.py" assess \
     --airline DL --flight 2957 --date 2026-08-11 \
     --held 21F --held-position window
 ```
@@ -172,7 +174,7 @@ Finish here unless the operator accepts the alert.
 For "make sure I have the best seats", or after a new booking appears.
 
 ```bash
-python3 /home/node/.claude/skills/tessl__expertflyer/scripts/upcoming-flights.py \
+python3 "${TRAVEL_SKILL_ROOT}/scripts/upcoming-flights.py" \
     --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ```
 
@@ -210,12 +212,12 @@ Only after Step 1, 2, 3 or 4 reported the wanted thing absent, or the operator e
 
 ```bash
 # Seat alert — needs --cabin and --want
-python3 /home/node/.claude/skills/tessl__expertflyer/scripts/expertflyer.py create-alert \
+python3 "${TRAVEL_SKILL_ROOT}/scripts/expertflyer.py" create-alert \
     --kind seat --airline DL --flight 2957 --date 2026-08-11 \
     --origin ATL --destination YYZ --cabin "comfort+" --want non-middle
 
 # Fare-class alert — needs --class
-python3 /home/node/.claude/skills/tessl__expertflyer/scripts/expertflyer.py create-alert \
+python3 "${TRAVEL_SKILL_ROOT}/scripts/expertflyer.py" create-alert \
     --kind fare-class --airline KL --flight 642 --date 2026-08-31 \
     --origin JFK --destination AMS --class Z
 ```
@@ -242,7 +244,7 @@ Run when a step above reports an `error` field.
 On every other value:
 
 ```bash
-python3 /home/node/.claude/skills/tessl__expertflyer/scripts/expertflyer.py alerts
+python3 "${TRAVEL_SKILL_ROOT}/scripts/expertflyer.py" alerts
 ```
 
 The `error` value names the fault and is not re-derivable here — relay it verbatim:
