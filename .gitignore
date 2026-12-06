@@ -62,3 +62,6 @@ Thumbs.db
 .vscode/skills/tessl__*
 .vscode/skills/.gitignore
 # === end Tessl-generated artifacts ===
+
+# Pinned ACR source checkout used only by the release job.
+/.test-dependencies/acr/
