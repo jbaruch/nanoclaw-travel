@@ -5,9 +5,9 @@ description: Check seat availability or fare-class (upgrade) inventory on a flig
 
 # ExpertFlyer
 
-Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
-
 This skill is an action router — pick the step that matches the operator's intent and execute only that step. Do not run other steps; do not parallelize.
+
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 
 Every alert request is **check first, alert only if absent**. An alert for something already bookable is worse than useless: it delays the booking while the operator waits for an email describing space they could have taken on the spot. Report the check result either way, so it is visible why no alert was set. Only skip the check when the operator explicitly says to set the alert regardless.
 

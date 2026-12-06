@@ -4,7 +4,6 @@ description: "Adaptive scheduler for the TripIt/byAir refresh of active-flights.
 cadence: "*/5 * * * *"
 # agentModel renewal: no scanner tracks this pin. Re-check it on each new Claude model release and bump it in its own PR.
 
-Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `FLIGHT_ASSIST_ROOT` is the co-installed flight-assist skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 agentModel: "claude-haiku-5-5"
 script: "precheck.py"
 precheck_timeout_ms: 120000
@@ -14,6 +13,8 @@ user-invocable: false
 # sync-tripit (adaptive scheduler)
 
 This skill is an action router — pick the step that matches the user's intent and execute only that step. Do not run other steps; do not parallelize.
+
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `FLIGHT_ASSIST_ROOT` is the co-installed flight-assist skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 
 Available actions:
 - Diagnose a failed precheck run (operator request while troubleshooting a sync that isn't updating; the run log shows `precheck_internal_error`)

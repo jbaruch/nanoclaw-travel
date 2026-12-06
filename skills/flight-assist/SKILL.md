@@ -4,7 +4,6 @@ description: Flight assist for tracked flights. Its precheck polls byAir every 2
 cadence: "*/2 * * * *"
 # agentModel renewal: no scanner tracks this pin. Re-check it on each new Claude model release and bump it in its own PR.
 
-Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 agentModel: "claude-haiku-5-5"
 script: "precheck.py"
 precheck_timeout_ms: 75000
@@ -13,6 +12,8 @@ precheck_timeout_ms: 75000
 # Flight Assist
 
 This skill is an action router — pick the step that matches the user's intent and execute only that step. Do not run other steps; do not parallelize.
+
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 
 Available actions:
 - Diagnose env (verify byAir + Google Maps credentials)

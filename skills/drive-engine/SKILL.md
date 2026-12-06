@@ -4,7 +4,6 @@ description: The unified drive-block engine. Manages the travel-time / driving b
 cadence: "*/30 * * * *"
 # agentModel renewal: no scanner tracks this pin. Re-check it on each new Claude model release and bump it in its own PR.
 
-Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 agentModel: "claude-haiku-5-5"
 script: "reconcile_sweep.py"
 ---
@@ -12,6 +11,8 @@ script: "reconcile_sweep.py"
 # Drive Engine
 
 This skill is an action router — pick the step that matches the situation and execute only that step. Do not run other steps; do not parallelize.
+
+Resolve each root named in the commands to the directory containing that skill’s loaded `SKILL.md`. `TRAVEL_SKILL_ROOT` is this skill. Replace the root placeholders with their verified absolute paths and keep the quotes. Co-installed skills must come from the same channel. Report a missing skill or script instead of substituting another copy.
 
 The precheck (`reconcile_sweep.py`) plans and applies every `Drive:` block change — airport, meeting, and lodging drives — every ~30 minutes, diffing against the calendar and touching only its own blocks. It leaves legacy drive-planner / flight-assist blocks alone (you clean those up). Its contract — inputs, apply counts, the fail-closed no-wake payload on error, and the wake gating — lives in `reconcile_sweep.py` (module docstring, `build_sweep_payload`) and `calendar_apply.apply_plan`. Do not restate its logic here.
 
