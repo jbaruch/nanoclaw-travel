@@ -561,6 +561,33 @@ def test_definitive_failure_is_shared_by_both_sweep_callers(
 
 
 @pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        ("OVER_QUERY_LIMIT", {"status": "OVER_QUERY_LIMIT"}),
+        ("UNKNOWN_ERROR", {"status": "UNKNOWN_ERROR"}),
+        (
+            "MAX_ROUTE_LENGTH_EXCEEDED",
+            {"status": "OK", "rows": [{"elements": [{"status": "MAX_ROUTE_LENGTH_EXCEEDED"}]}]},
+        ),
+        ("MALFORMED_RESPONSE", {"status": "OK", "rows": []}),
+    ],
+)
+def test_sweep_maps_does_not_cache_non_definitive_google_failures(monkeypatch, status, payload):
+    import maps_client
+
+    monkeypatch.setattr(maps_client, "_get_json", lambda _url, _timeout: payload)
+    client = maps_client.MapsClient("offline")
+    maps = reconcile_sweep._SweepMaps(client)
+    pair = ("100 Venue Street", "300 Outside Street")
+
+    for _ in range(2):
+        with pytest.raises(MapsError) as exc:
+            maps.travel_time(*pair)
+        assert exc.value.status == status
+    assert client.distance_matrix_attempts == 2
+
+
+@pytest.mark.parametrize(
     ("google_transient", "backup_transient"), [(True, False), (False, True), (True, True)]
 )
 def test_sweep_maps_mixed_failures_can_recover(monkeypatch, google_transient, backup_transient):
