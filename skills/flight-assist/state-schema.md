@@ -305,6 +305,28 @@ Each entry's fields:
 - `connection_at_risk_fired` — Cross-flight: projected transfer window on this leg-2 has fallen below `min_transfer_minutes`. Carried on the leg-2 (downstream) record so the marker survives leg-1 landing
 - `gate_assignment_fired` — The once-per-flight gate + terminal readout is consumed after acknowledged delivery. Before that receipt, departure gate moves coalesce into the pending readout; on a readout wake the redundant departure gate_change is dropped while an arrival-gate move can still surface. A flight already boarding or gone, whose readout is unreachable, surfaces gate moves directly
 
+## Read-only airport parking input
+
+Contract: flight-assist-airport-parking-read-v1
+
+The private NanoClaw Host airport parking producer may read these files in the
+current verified owner's flight-assist state, only after the matching Host
+authority and protected airport enrollment allow it. Flight Assist remains the
+sole writer.
+
+- Read `active-flights.json` schema 9 and only the schema-9
+  `flight-<flight_id>.json` records named by its index. Require unique positive
+  integer IDs, matching embedded flight IDs, and owner flight records for
+  correlation. Other records do not count as owner flights.
+- Read only the home-address field of co-shipped `config.json` schema 9. It is
+  private routing input, not notice content or approval.
+- Read bounded consistent regular files from the verified state directory. A
+  missing, malformed, unreadable, or unsupported snapshot is incomplete, not an
+  empty trip. Do not migrate, repair, or write any of these files.
+
+This read supplies trip timing and identity evidence only. It does not enroll a
+vehicle, grant a provider call, authorize any notice, or enable the producer.
+
 ## Atomic Writes
 
 Every `write_*` helper uses write-to-tmp + `os.replace` in the same directory so a kill mid-write doesn't leave a half-written file. Cross-device renames are not atomic — the state dir must live on a single filesystem.
