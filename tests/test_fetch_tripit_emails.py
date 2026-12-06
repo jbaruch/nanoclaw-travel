@@ -454,6 +454,20 @@ def test_missing_mount_entirely_fails_closed(monkeypatch):
     assert "additionalTiles" in err
 
 
+def test_acr_requires_the_matching_admin_helpers(monkeypatch, tmp_path, capsys):
+    own_skill = tmp_path / "acr__jbaruch__nanoclaw-travel__nightly-travel-sync"
+    monkeypatch.setattr(fetch_module, "__file__", str(own_skill / "scripts" / SCRIPT.name))
+    monkeypatch.delenv("NANOCLAW_HEARTBEAT_SCRIPTS", raising=False)
+    legacy = tmp_path / "tessl__heartbeat" / "scripts"
+    legacy.mkdir(parents=True)
+    expected = tmp_path / "acr__jbaruch__nanoclaw-admin__heartbeat" / "scripts"
+    assert fetch_module._heartbeat_scripts_dir() == str(expected)
+    assert fetch_module.main([SCRIPT.name, SYNTH_QUERY]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(expected) in captured.err
+
+
 # --- config failures ------------------------------------------------------
 
 
