@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.35 — 2026-12-06
+
+- Cover selective rerouting when a meeting nears departure (#420)
+
 ## 0.3.34 — 2026-12-06
 
 - Document missing Renovate coverage for the publish workflow pin (#419)
