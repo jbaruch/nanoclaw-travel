@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.34 — 2026-12-06
+
+- Document missing Renovate coverage for the publish workflow pin (#419)
+
 ## 0.3.33 — 2026-12-06
 
 - Verify retryable Maps failures are not cached within a sweep (#418)
