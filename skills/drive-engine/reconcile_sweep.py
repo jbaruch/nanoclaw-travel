@@ -146,19 +146,30 @@ _DELAY_FRESHNESS_WINDOW = timedelta(hours=24)
 
 
 class _SweepMaps:
-    """Share successful Google estimates for exact directed inputs in one sweep."""
+    """Share Google estimates and definitive no-route failures for one sweep."""
 
     def __init__(self, maps: MapsClient):
         self._maps = maps
         self._google: dict[tuple[str, str], TravelTime] = {}
+        self._no_routes: dict[tuple[str, str], tuple[str, str]] = {}
 
     def travel_time(self, origin: str, destination: str) -> TravelTime:
+        from maps_client import MapsError
+
         key = (origin, destination)
         if key in self._google:
             return self._google[key]
-        estimate = self._maps.travel_time(origin, destination)
-        # A failure or fallback in one caller must not prevent the other's
-        # own Google attempt. Each caller still decides what evidence to admit.
+        if key in self._no_routes:
+            status, message = self._no_routes[key]
+            raise MapsError(status, message, definitive_no_route=True)
+        try:
+            estimate = self._maps.travel_time(origin, destination)
+        except MapsError as exc:
+            if exc.definitive_no_route:
+                self._no_routes[key] = (exc.status, exc.message)
+            raise
+        # A fallback answer must not prevent the other caller's Google attempt.
+        # Each caller still decides what evidence to admit.
         if estimate.source == "google":
             self._google[key] = estimate
         return estimate

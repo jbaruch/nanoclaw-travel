@@ -60,14 +60,23 @@ _COORDINATES = re.compile(r"(-?\d{1,3}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)")
 _TOMTOM_GEOCODE_ENDPOINT = "https://api.tomtom.com/search/2/geocode"
 _TOMTOM_ROUTE_ENDPOINT = "https://api.tomtom.com/routing/1/calculateRoute"
 
+# Only explicit pair-level negatives. Transport, quota, and ambiguous
+# provider failures can still recover on another attempt.
+_NO_ROUTE_STATUSES = frozenset(
+    {"NOT_FOUND", "ZERO_RESULTS", "TOMTOM_GEOCODE_ZERO_RESULTS", "TOMTOM_ZERO_RESULTS"}
+)
+
 
 class MapsError(Exception):
-    """Raised when a routing provider returns a non-OK status."""
+    """A provider failure, optionally definitive for the requested pair."""
 
-    def __init__(self, status: str, message: str):
+    def __init__(self, status: str, message: str, *, definitive_no_route: bool | None = None):
         super().__init__(f"{status}: {message}")
         self.status = status
         self.message = message
+        self.definitive_no_route = (
+            status in _NO_ROUTE_STATUSES if definitive_no_route is None else definitive_no_route
+        )
 
 
 @dataclass(frozen=True)
@@ -175,11 +184,12 @@ class TomTomClient:
         url = f"{_TOMTOM_GEOCODE_ENDPOINT}/{encoded}.json?{params}"
         payload = _get_json(url, self._timeout)
 
-        results = payload.get("results") or []
+        results = payload.get("results")
         if not results:
             raise MapsError(
                 "TOMTOM_GEOCODE_ZERO_RESULTS",
                 f"TomTom geocode returned no match for {query!r}",
+                definitive_no_route=results == [],
             )
         position = results[0].get("position") or {}
         lat = position.get("lat")
@@ -211,11 +221,12 @@ class TomTomClient:
         url = f"{_TOMTOM_ROUTE_ENDPOINT}/{path}/json?{params}"
         payload = _get_json(url, self._timeout)
 
-        routes = payload.get("routes") or []
+        routes = payload.get("routes")
         if not routes:
             raise MapsError(
                 "TOMTOM_ZERO_RESULTS",
                 f"TomTom found no route from {origin_resolved} → {dest_resolved}",
+                definitive_no_route=routes == [],
             )
         summary = routes[0].get("summary") or {}
         travel_time = summary.get("travelTimeInSeconds")
@@ -329,6 +340,10 @@ class MapsClient:
                 raise MapsError(
                     "ALL_PROVIDERS_FAILED",
                     f"Google failed ({google_err}); TomTom backup failed ({tomtom_err})",
+                    definitive_no_route=all(
+                        isinstance(err, MapsError) and err.definitive_no_route
+                        for err in (google_err, tomtom_err)
+                    ),
                 ) from tomtom_err
 
     def _google_travel_time(self, origin: str, destination: str) -> TravelTime:

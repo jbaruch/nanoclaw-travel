@@ -1159,7 +1159,9 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
         pair = (query["origins"][0], query["destinations"][0])
         calls.append(pair)
         if reject_proximity and pair == outbound and calls.count(outbound) == 1:
-            return {"status": "ZERO_RESULTS"}
+            if first_proximity == "tomtom":
+                return {"status": "OK", "rows": [{"elements": [{"status": "ZERO_RESULTS"}]}]}
+            return {"status": "UNKNOWN_ERROR"}
         element = {
             "status": "OK",
             "distance": {"value": 950},
