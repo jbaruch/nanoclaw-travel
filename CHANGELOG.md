@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.37 — 2026-12-06
+
+- Publish the read-only Flight Assist input contract for protected airport parking (#423).
+
 ## 0.3.36 — 2026-12-06
 
 - Publish the existing travel skills and rules to ACR alongside Tessl.
