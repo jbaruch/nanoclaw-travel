@@ -21,7 +21,7 @@ For an ACR-managed checkout, install the package after its ACR release is publis
 acr install github:jbaruch/nanoclaw-travel
 ```
 
-NanoClaw deployments that still load Tessl overlays use the legacy installation below. Installing the ACR package does not switch a running overlay.
+Use the Tessl fallback below only while your deployment cannot consume ACR overlays. Migrate the deployment to ACR when it supports those overlays. Installing an ACR package alone does not switch a running overlay.
 
 ```
 tessl install jbaruch/nanoclaw-travel
