@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.32 — 2026-12-06
+
+- Avoid duplicate definitive no-route lookups within a drive sweep (#417)
+
 ## 0.3.31 — 2026-12-05
 
 - Use a synthetic trip in the changelog example (#416)
