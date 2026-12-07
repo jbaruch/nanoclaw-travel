@@ -185,7 +185,7 @@ def _should_sync_now(state_module: ModuleType, *, now: datetime) -> tuple[bool, 
         flight_state = state_module.read_flight_state_snapshot(fid)
         if flight_state is None:
             # No usable per-flight state (file missing or old schema).
-            # Fall through; the owner's next sync will rewrite it.
+            # Fall through. Only an ordinary owner write refreshes the record.
             continue
         dep_str = flight_state.get("scheduled_dep_time")
         if not dep_str:

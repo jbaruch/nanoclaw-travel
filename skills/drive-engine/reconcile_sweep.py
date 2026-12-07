@@ -1832,7 +1832,7 @@ def _run_sweep() -> dict:
     from state import (
         MAX_LIVE_ORIGIN_AGE_MINUTES,
         read_active_flights,
-        read_config,
+        read_config_view,
         read_flight_state,
     )
     from trip_origin import (
@@ -1844,7 +1844,7 @@ def _run_sweep() -> dict:
     )
 
     now = datetime.now(UTC)
-    config = read_config() or {}
+    config = read_config_view() or {}
     if "ev_planning" in config:
         from ev_preferences import validate_ev_preferences
 

@@ -20,8 +20,7 @@ doesn't leave a half-written file on disk.
 
 Owner skill: `flight-assist` (this plugin). Per `coding-policy:
 stateful-artifacts`, only the owner skill migrates `schema_version`.
-Reader skills (other plugins, future agent-side actions) treat any
-mismatched `schema_version` as "no usable prior state".
+Flight and index upgrades are persisted only by ordinary owner writes.
 
 See `state-schema.md` (sibling file) for the full per-record contract.
 
@@ -33,7 +32,7 @@ Public API:
     # module is imported by its bare name (matches nanoclaw-core's convention).
     from state import (
         STATE_SCHEMA_VERSION,
-        read_config, write_config,
+        read_config, read_config_view, write_config,
         read_active_flights, write_active_flights,
         read_flight_state, write_flight_state, delete_flight_state,
         list_flight_state_ids,
@@ -44,13 +43,15 @@ Public API:
         state_dir,
     )
 
-Non-owner reader contract: any plugin that reads (but does not own) this
-state — sync-tripit, future agent-side composition, other plugins — MUST
-use the `*_snapshot` entry points. They treat ANY schema_version other
-than the current `STATE_SCHEMA_VERSION` as "no usable prior state"
+The co-shipped Drive sweep uses the owner's read-only flight and index
+views and `read_config_view`, so accepted older records remain available to
+its planner without being rewritten.
+
+The sync-tripit gate uses the `*_snapshot` entry points. They treat any
+schema_version other than the current `STATE_SCHEMA_VERSION` as "no usable prior state"
 (return None / []) without rewriting the file, satisfying
 `coding-policy: stateful-artifacts`'s single-owner migration rule:
-BELOW, the next owner-skill invocation upgrades the file; ABOVE, the
+BELOW, a later owner write upgrades the file; ABOVE, the
 reading plugin is lagging behind the owner mid-rollout and degrades
 safely instead of wedging until upgraded. Owner-side reads stay strict
 — a schema_version above the current raises `StateError` from the
@@ -152,7 +153,11 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 
 
 def _read_json_with_version(
-    path: Path, *, migrate: bool = True, schema_version: int = STATE_SCHEMA_VERSION
+    path: Path,
+    *,
+    migrate: bool = True,
+    schema_version: int = STATE_SCHEMA_VERSION,
+    rewrite_migrated: bool = False,
 ) -> dict | None:
     """Read a JSON file, validate schema_version. Return None if missing.
 
@@ -164,14 +169,15 @@ def _read_json_with_version(
     Config selects CONFIG_SCHEMA_VERSION; other records use STATE_SCHEMA_VERSION.
     Any OTHER version is handled per the `migrate` kwarg:
     - `migrate=True` (owner path): a LOWER version runs `_migrate`,
-      which upgrade-and-rewrites the file before returning; unknown
+      which upgrades the payload in memory; unknown
       lower versions raise StateError. A HIGHER version raises
       StateError — the owner is authoritative for its schema and must
-      never run behind its own state files.
+      never run behind its own state files. Only the config owner retains
+      the historical rewrite-on-read behavior via `rewrite_migrated`.
     - `migrate=False` (non-owner reader path): both LOWER and HIGHER
       versions return None per `coding-policy: stateful-artifacts` —
       "no usable prior state". Non-owner readers must NOT migrate
-      (lower: the next owner-skill invocation upgrades the file) and
+      (lower: a later owner write upgrades the file) and
       a newer record means the reader is lagging, not that the state
       is broken (higher: escalating would wedge every consumer for
       the whole cross-pipeline rollout window).
@@ -214,20 +220,18 @@ def _read_json_with_version(
         if not migrate:
             return None
         payload = _migrate(payload, from_version=version, path=path, schema_version=schema_version)
+        if rewrite_migrated:
+            _atomic_write_json(path, payload)
     return payload
 
 
 def _migrate(
     payload: dict, *, from_version: int, path: Path, schema_version: int = STATE_SCHEMA_VERSION
 ) -> dict:
-    """Owner-side schema migration. Upgrades old payloads in place and rewrites.
+    """Upgrade an old payload in memory without touching the file.
 
-    Preserve existing flight and notice state. Non-owner readers see the
-    latest schema after the owner skill (this module) reads an older file.
-    Per `coding-policy: stateful-artifacts`, only the owner skill
-    migrates; readers from other plugins use the `*_snapshot` entry
-    points, which treat any version mismatch as "no usable prior
-    state" and never invoke this function.
+    Preserve existing flight and notice state. Exact-version snapshot
+    entry points never invoke this function.
 
     Each branch handles one version transition and they chain: a v1
     record steps 1→2→3 in a single call. Re-running a migration on
@@ -312,9 +316,6 @@ def _migrate(
             recheck = payload.get("traffic_recheck")
             if isinstance(recheck, dict) and recheck.get("kind") == "quota_hold":
                 del payload["traffic_recheck"]
-            _validate_flight_state_payload(payload, source=path)
-        elif path.name == ACTIVE_FLIGHTS_FILE:
-            _active_flight_ids(payload)
         version = 10
     if version != schema_version:
         # Unknown older version: refuse to silently pass through. The
@@ -327,7 +328,6 @@ def _migrate(
             f"restore a known version"
         )
     payload["schema_version"] = schema_version
-    _atomic_write_json(path, payload)
     return payload
 
 
@@ -339,6 +339,13 @@ def read_config() -> dict | None:
     The root owner schema/version checks remain strict. Config has its own
     version so a new optional planner setting does not invalidate flight records.
     """
+    return _read_json_with_version(
+        state_dir() / CONFIG_FILE, schema_version=CONFIG_SCHEMA_VERSION, rewrite_migrated=True
+    )
+
+
+def read_config_view() -> dict | None:
+    """Read the same config as the owner, without persisting legacy upgrades."""
     return _read_json_with_version(state_dir() / CONFIG_FILE, schema_version=CONFIG_SCHEMA_VERSION)
 
 
@@ -620,10 +627,9 @@ def write_config(config: dict) -> None:
 def read_active_flights() -> list[int]:
     """Return the list of currently-tracked flight_ids. Empty list if no index.
 
-    Owner-skill path: triggers `_migrate` on schema_version mismatch and
-    rewrites the file at the latest version. Non-owner reader skills
-    (e.g. sync-tripit) MUST call `read_active_flights_snapshot` instead
-    — see `coding-policy: stateful-artifacts`.
+    Flight Assist and its co-shipped Drive sweep normalize supported legacy
+    records in memory. Only `write_active_flights` persists the current version.
+    The sync-tripit gate uses `read_active_flights_snapshot` instead.
 
     Raises StateError if the field is missing, of the wrong shape, or
     contains any non-int element. No silent coercion: a stored
@@ -662,13 +668,9 @@ def read_active_flights_snapshot() -> list[int]:
     Same return shape as `read_active_flights`, but any schema_version
     OTHER THAN `STATE_SCHEMA_VERSION` is treated as "no usable prior
     state" (returns `[]`) instead of invoking `_migrate` or raising.
-    Per `coding-policy: stateful-artifacts`, only the owner skill
-    (flight-assist) may migrate; non-owner skills (sync-tripit, other
-    plugins) call this function on every read so they never trigger an
-    owner-side rewrite. Lower version: the next owner-skill invocation
-    upgrades the file. Higher version: this reader is lagging behind
-    the owner mid-rollout; it degrades to no-prior-state instead of
-    wedging until the consumer plugin is upgraded.
+    The sync-tripit gate uses this exact-version view. A later owner write
+    upgrades a legacy file. A newer file means the reader is lagging behind
+    the owner mid-rollout.
 
     StateError is still raised on integrity failures: JSON corruption,
     non-object payload, missing schema_version, or schema_version of a
@@ -707,9 +709,9 @@ def write_active_flights(flight_ids: list[int]) -> None:
 def read_flight_state(flight_id: int) -> dict | None:
     """Return the per-flight state record or None on first run.
 
-    Owner-skill path: triggers `_migrate` on schema_version mismatch.
-    Non-owner reader skills MUST call `read_flight_state_snapshot`
-    instead — see `coding-policy: stateful-artifacts`.
+    Flight Assist and its co-shipped Drive sweep normalize supported legacy
+    records in memory. Only `write_flight_state` persists the current version.
+    The sync-tripit gate uses `read_flight_state_snapshot` instead.
 
     Validates `flight_id` is a plain int (ValueError if not — same
     contract as write_flight_state and delete_flight_state) and the
@@ -732,14 +734,9 @@ def read_flight_state_snapshot(flight_id: int) -> dict | None:
 
     Same shape as `read_flight_state`, but any schema_version OTHER
     THAN `STATE_SCHEMA_VERSION` is treated as "no usable prior state"
-    (returns `None`) instead of invoking `_migrate` or raising. Per
-    `coding-policy: stateful-artifacts`, only the owner skill
-    (flight-assist) may migrate; non-owner skills call this so they
-    never trigger an owner-side rewrite. Lower version: the next
-    owner-skill invocation upgrades the file on its own read. Higher
-    version: this reader is lagging behind the owner mid-rollout; it
-    degrades to no-prior-state instead of wedging until the consumer
-    plugin is upgraded.
+    (returns `None`) instead of invoking `_migrate` or raising. The sync-tripit
+    gate uses this exact-version view. A later owner write upgrades a legacy
+    file. A newer file means the reader is lagging behind the owner mid-rollout.
 
     StateError still raises on integrity failures: corrupt JSON,
     non-object payload, missing schema_version, schema_version of a

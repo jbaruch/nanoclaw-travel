@@ -4,7 +4,10 @@ Documents the on-disk state files the flight-assist plugin reads and writes. Per
 
 ## Owner Skill
 
-`flight-assist` (this plugin) is the sole owner. Only this skill migrates `schema_version`. Reader skills (other plugins, agent-side composition, sync-tripit) call the snapshot reader API — `read_active_flights_snapshot` / `read_flight_state_snapshot` — which treats ANY `schema_version` other than the current `STATE_SCHEMA_VERSION` as "no usable prior state" and returns without rewriting the file: below, the owner hasn't migrated the file yet; above, the reading plugin is lagging behind the owner mid-rollout and degrades safely instead of wedging. Owner-side reads stay strict — a `schema_version` above the current raises `StateError` from the owner path only (the owner must never run behind its own state files). See Migration Policy below.
+`flight-assist` is the sole owner of schema changes. The owner and its co-shipped
+Drive sweep use the owner's validated flight and index views, which normalize
+legacy files in memory. The sync-tripit gate uses exact-version snapshot readers.
+The Host airport-parking reader uses its own read-only contract below.
 
 ## State Directory
 
@@ -83,7 +86,7 @@ Owner reader/writer contract:
 - All owner entry points, including migration, set-home and calendar reconciliation, atomically replace state through an exclusive same-directory temporary file with mode `0600` established before writing private bytes. Replacement failure preserves the previous file and cleans only that temporary file.
 - Config 7→8 migration preserves all prior fields and makes no mapping/measurement claim. Main root-version rules and all existing flight gates remain; shared optional input does not interrupt flight polling.
 
-Config 8→9 is an additive owner migration preserving every prior field. Only `config.json` uses `CONFIG_SCHEMA_VERSION`; active-flight and per-flight records use `STATE_SCHEMA_VERSION`. The same owner read/write APIs serve every config consumer. Install the updated co-shipped readers and retire old active agents before the first config-9 write; an old owner refuses version 9 rather than downgrading it. Unsupported future config versions retain the strict refusal behavior. No new file or config writer is introduced.
+Config 8→9 is an additive owner migration preserving every prior field. Only `config.json` uses `CONFIG_SCHEMA_VERSION`; active-flight and per-flight records use `STATE_SCHEMA_VERSION`. The Drive sweep uses the owner's read-only `read_config_view()`, which accepts the same versions as `read_config()` without persisting upgrades. The config owner's read/write contract is unchanged. Install the updated co-shipped readers and retire old active agents before the first config-9 write; an old owner refuses version 9 rather than downgrading it. Unsupported future config versions retain the strict refusal behavior. No new file or config writer is introduced.
 
 ### `active-flights.json`
 
@@ -316,7 +319,7 @@ sole writer.
 
 - During the rollout, accept schemas 9 and 10 independently for
   `active-flights.json` and each `flight-<flight_id>.json` named by the index.
-  A mixed-version snapshot is expected because the owner migrates files
+  A mixed-version snapshot is expected because the owner writes files
   separately. Require unique positive integer IDs, matching embedded flight
   IDs, and owner flight records for correlation. Other records do not count as
   owner flights. The parking reader does not use `traffic_recheck`.
@@ -330,9 +333,10 @@ This read supplies trip timing and identity evidence only. It does not enroll a
 vehicle, grant a provider call, authorize any notice, or enable the producer.
 
 Deploy and verify the Host reader with dual acceptance **before** enabling
-the Travel release that writes schema 10, including its on-read migrations.
+the Travel release that writes schema 10.
 Remove Host acceptance of schema 9 only after the owner no longer has v9 flight
-or index records. Config remains at schema 9 throughout.
+or index records. Reads cannot complete that transition; a file stays at v9
+until it is rewritten or removed by normal owner processing. Config remains at schema 9 throughout.
 
 ## Atomic Writes
 
@@ -346,20 +350,32 @@ Every `write_*` helper uses write-to-tmp + `os.replace` in the same directory so
 
 - Equal to current → return the payload
 - Higher than current → `StateError` (the owner is authoritative for its schema and must never run behind its own state files; never silently downgrade)
-- Lower than current → run the owner-side migration in `_migrate`, rewrite at the current version, return the upgraded payload
+- Supported older version → run the owner's migration chain in memory and return the upgraded payload. For flight/index data, only ordinary owner writes persist the result. The config owner's `read_config()` still persists supported older config upgrades as before
 - Missing, wrong type (non-int, including `bool`) → `StateError` with actionable repair message
 
-Non-owner readers (sync-tripit, future cross-plugin composition) call the dedicated snapshot entry points: `read_active_flights_snapshot()` and `read_flight_state_snapshot(flight_id)`. These mirror the owner-side functions' return shapes but treat ANY `schema_version` other than `STATE_SCHEMA_VERSION` as "no usable prior state" (return `[]` / `None`) without invoking `_migrate` — lower means the owner hasn't migrated the file yet; higher means the reading plugin is lagging behind the owner mid-rollout and degrades safely instead of wedging until upgraded (per `coding-policy: stateful-artifacts`, Cross-Pipeline Schema Bumps). Corrupt JSON, a missing/non-int `schema_version`, or a missing required field at the current schema still raises `StateError` from the snapshot path. Only the owner skill (`flight-assist`, this plugin, via `state.py:_migrate`) migrates.
+The co-shipped Drive sweep uses `read_active_flights()`, `read_flight_state()`
+and `read_config_view()`. Its inputs accept each supported version independently.
+These reads do not write, and unsupported or malformed input still fails the
+sweep rather than dropping flights from the plan.
 
-Migrations chain: `state.py:_migrate` steps a record through every intermediate version in one call (a v1 record runs v1→v2→v3 before returning), so an old file lands at the current version on its first owner-side read.
+The sync-tripit gate uses `read_active_flights_snapshot()` and
+`read_flight_state_snapshot(flight_id)`. For any integer version other than
+`STATE_SCHEMA_VERSION`, each returns no usable prior state (`[]` or `None`)
+without invoking `_migrate` or writing. The gate retains its bounded mtime
+check. Corrupt JSON, a missing/non-integer version, or a missing required field
+at the current schema still raises `StateError`.
+
+Migrations chain through every intermediate version in a single read. The
+historical steps below describe shape transitions. They no longer imply a
+read-time rewrite for a flight or index file.
 
 ### v1 → v2
 
-Per-flight state: `phase_markers` gains `connection_at_risk_fired: false`. The owner-side migration in `state.py:_migrate` adds the missing key on first read and rewrites the file at v2. Config and active-flights files have no shape change at v2 — they receive a schema_version bump only.
+Per-flight state: `phase_markers` gains `connection_at_risk_fired: false`. The owner-side migration in `state.py:_migrate` adds the missing key to the in-memory payload. Config and active-flights files have no shape change at v2 — they receive a schema_version bump only.
 
 ### v2 → v3
 
-Per-flight state: gains the `calendar_events` map (empty `{}` on migration). The owner-side migration in `state.py:_migrate` adds the missing key on first read — scoped by the `flight-<id>.json` filename, not by payload contents, so a config/active-flights file (or any future record that happens to carry a `flight_id` key) is never given this per-flight-only field — and rewrites the file at v3. Config and active-flights files have no shape change at v3 — they receive a schema_version bump only.
+Per-flight state: gains the `calendar_events` map (empty `{}` on migration). The owner-side migration in `state.py:_migrate` adds the missing key on first read — scoped by the `flight-<id>.json` filename, not by payload contents, so a config/active-flights file (or any future record that happens to carry a `flight_id` key) is never given this per-flight-only field. Config and active-flights files have no shape change at v3 — they receive a schema_version bump only.
 
 ### v3 → v4
 
@@ -371,7 +387,7 @@ Config: gains five optional airport-clearance fields, `airport_clearance_domesti
 
 ### v5 → v6
 
-Per-flight state: `phase_markers` gains `gate_assignment_fired: false`. The owner-side migration in `state.py:_migrate` adds the missing key on first read — scoped to the `flight-<id>.json` files — and rewrites the file at v6. Config and active-flights files have no shape change at v6 — they receive a schema_version bump only.
+Per-flight state: `phase_markers` gains `gate_assignment_fired: false`. The owner-side migration in `state.py:_migrate` adds the missing key on first read — scoped to the `flight-<id>.json` files. Config and active-flights files have no shape change at v6 — they receive a schema_version bump only.
 
 ### v6 → v7
 
@@ -383,7 +399,7 @@ Config gains optional `ev_planning` owned by `ev_preferences.py`; its complete n
 
 ### v8 → v9
 
-Per-flight records gain optional `traffic_recheck` metadata. The owner bumps the version on first read without backfilling it, so the first eligible poll still queries Maps. The active-flight index changes version only. Config’s independent 8→9 migration adds the optional venue-radius setting described above.
+Per-flight records gain optional `traffic_recheck` metadata. The owner normalizes the version without backfilling the field, so the first eligible poll still queries Maps. The active-flight index changes version only. Config’s independent 8→9 migration adds the optional venue-radius setting described above.
 
 ### v9 → v10 (flight and index only)
 
@@ -394,20 +410,21 @@ or reusing the route-wide deadline. Other recheck metadata is preserved and stay
 the signature and deadline checks on each eligible poll. A Google quota refusal still creates
 a bounded Google cooldown when TomTom returns a fresh estimate.
 
-The owner validates the migrated records before atomically rewriting them. Snapshots, calendar
-state and notice markers are preserved. The index changes version only and config does not
-migrate. The co-shipped snapshot APIs keep their no-write, no-usable-prior-state fallback for
-mismatched versions, including sync-tripit's bounded mtime check. The separately deployed
-Host reader follows the reader-first rollout above.
+The owner validates the normalized reads. The ordinary index and flight writers
+persist v10 atomically. Snapshots, calendar state and notice markers are
+preserved. The index changes version only and config does not migrate to v10.
+A read can return an older snapshot if a write overlapped it, but it cannot
+overwrite the newer file. These are per-file writes, not a transaction across
+the index and flights.
 
 ## Bump Procedure
 
 When adding or renaming a field:
 
-1. Bump the affected artifact’s version in `state.py` (`CONFIG_SCHEMA_VERSION` for config) and document the new shape in this file
-2. Add migration logic to `state.py` that reads old `schema_version` and rewrites the upgraded shape via the owner-skill code path (the precheck, the agent on wake, sync-tripit — every entry point that uses `read_flight_state` from inside `flight-assist`)
-3. Non-owner reader skills (other plugins, future cross-plugin composition) call `read_active_flights_snapshot` / `read_flight_state_snapshot` instead of the owner-side helpers; the snapshot readers treat any mismatched `schema_version` as "no usable prior state" and return without rewriting. Migration happens exclusively on the owner-skill's next read
-4. CHANGELOG entry describing the version bump and the owner-side migration path — an un-headed `### ` block at the top of `CHANGELOG.md`; the publish stamp step adds the `## <version> — <date>` heading (no `## Unreleased` section — that heading is forbidden per `coding-policy: context-artifacts` CHANGELOG Hygiene)
+1. Bump the affected artifact’s version in `state.py` (`CONFIG_SCHEMA_VERSION` for config) and document the new shape in this file.
+2. Add migration logic to `state.py` for accepted older versions. Persist flight and index upgrades only through ordinary owner writes.
+3. Keep readers read-only. Document whether they accept both versions or use the exact-version no-prior-state fallback. For separately deployed readers, follow the reader-first rollout above.
+4. Add a CHANGELOG entry describing the version bump and the owner-side migration path in an un-headed `### ` block at the top of `CHANGELOG.md`. The publish stamp step adds the `## <version> — <date>` heading.
 
 ## Calendar-as-State: Airport Drive Blocks
 

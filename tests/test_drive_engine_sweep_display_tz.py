@@ -66,7 +66,7 @@ class _EmptyFetcher:
         return []
 
 
-def _stub_live_clients(monkeypatch, reader, state_dir: Path) -> dict:
+def _stub_live_clients(monkeypatch, reader, state_dir: Path, *, stub_flight_state=True) -> dict:
     """Stub every live dependency of `_run_sweep`; return the capture dict."""
     captured: dict = {}
 
@@ -83,9 +83,10 @@ def _stub_live_clients(monkeypatch, reader, state_dir: Path) -> dict:
     # Function-local imports inside `_run_sweep` read these module attributes
     # at call time.
     monkeypatch.setattr(operator_tz, "read_operator_tz", reader)
-    monkeypatch.setattr(state, "read_config", lambda: {"home_address": "12 Example St"})
-    monkeypatch.setattr(state, "read_active_flights", lambda: [])
-    monkeypatch.setattr(state, "read_flight_state", lambda _flight_id: None)
+    if stub_flight_state:
+        monkeypatch.setattr(state, "read_config_view", lambda: {"home_address": "12 Example St"})
+        monkeypatch.setattr(state, "read_active_flights", lambda: [])
+        monkeypatch.setattr(state, "read_flight_state", lambda _flight_id: None)
     monkeypatch.setattr(trip_origin, "load_travel_schedule", lambda: [])
     monkeypatch.setattr(skip_state, "load_active_skips", lambda _now: {})
 
@@ -156,6 +157,70 @@ def test_sweep_passes_the_operator_zone_to_the_meeting_planner(monkeypatch, tmp_
     assert captured["window_start"] == datetime(2026, 9, 11, 13, 0, tzinfo=UTC)
 
 
+@pytest.mark.parametrize("index_version", [9, 10])
+def test_sweep_consumes_mixed_flight_state_without_rewriting(monkeypatch, tmp_path, index_version):
+    _stub_live_clients(monkeypatch, lambda: None, tmp_path, stub_flight_state=False)
+    flight_root = tmp_path / "flight-assist"
+    flight_root.mkdir()
+    monkeypatch.setenv("FLIGHT_ASSIST_STATE_DIR", str(flight_root))
+    files = {
+        "config.json": {"schema_version": 8, "home_address": "Fixture Home"},
+        "active-flights.json": {"schema_version": index_version, "flight_ids": [109, 110]},
+    }
+    for version, flight_id in [(9, 109), (10, 110)]:
+        files[f"flight-{flight_id}.json"] = {
+            "schema_version": version,
+            "flight_id": flight_id,
+            "code": f"XX{flight_id}",
+            "ownership": "mine",
+            "trip_id": 1,
+            "scheduled_dep_time": "2026-09-18T09:00:00Z",
+            "scheduled_arr_time": "2026-09-18T11:00:00Z",
+            "dep_airport_id": 20,
+            "arr_airport_id": 28,
+            "last_polled_at": "2026-09-11T12:00:00Z",
+            "phase_markers": {
+                "day_before_fired": True,
+                "time_to_leave_fired": False,
+                "boarding_fired": False,
+                "arrival_logistics_fired": False,
+                "landed_acknowledged": False,
+                "connection_at_risk_fired": False,
+                "gate_assignment_fired": False,
+            },
+        }
+    for name, payload in files.items():
+        (flight_root / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    def on_disk():
+        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in flight_root.iterdir()}
+
+    before = on_disk()
+    monkeypatch.setattr(
+        reconcile_sweep,
+        "load_static_facts",
+        lambda: {
+            20: reconcile_sweep.StaticAirport(iata="JFK", lat=40.6, lon=-73.8),
+            28: reconcile_sweep.StaticAirport(iata="BNA", lat=36.1, lon=-86.7),
+        },
+    )
+    real_build = reconcile_sweep.build_plan
+
+    def capture_plan(**kwargs):
+        assert kwargs["home_address"] == "Fixture Home"
+        assert [r["flight_id"] for r in kwargs["flight_records"]] == [109, 110]
+        return real_build(**kwargs)
+
+    monkeypatch.setattr(reconcile_sweep, "build_plan", capture_plan)
+
+    def reject_write(*_args, **_kwargs):
+        pytest.fail("Drive sweep attempted to write Flight Assist state")
+
+    monkeypatch.setattr(state, "_atomic_write_json", reject_write)
+    assert reconcile_sweep._run_sweep()["wake_agent"] is False
+    assert on_disk() == before
+
+
 def test_sweep_passes_none_when_the_reader_has_no_zone(monkeypatch, tmp_path):
     captured = _stub_live_clients(monkeypatch, lambda: None, tmp_path)
     assert reconcile_sweep._run_sweep() == {
@@ -179,7 +244,7 @@ def test_home_metro_placeholder_routes_meeting_from_current_home(monkeypatch, tm
     )
     monkeypatch.setattr(addresses, "profile_path", lambda: profile)
     monkeypatch.setattr(home_address, "read_current_home", lambda: "12 Example St")
-    monkeypatch.setattr(state, "read_config", lambda: {})
+    monkeypatch.setattr(state, "read_config_view", lambda: {})
     monkeypatch.setattr(
         trip_origin,
         "load_travel_schedule",
@@ -359,7 +424,7 @@ def _overlap_sweep(monkeypatch, tmp_path, events, minutes, driving=()):
     real_build_plan = reconcile_sweep.build_plan
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
     monkeypatch.setattr(home_address, "read_current_home", lambda: "12 Example St")
-    monkeypatch.setattr(state, "read_config", lambda: {})
+    monkeypatch.setattr(state, "read_config_view", lambda: {})
     monkeypatch.setattr(trip_origin, "load_travel_schedule", lambda: [])
     monkeypatch.setattr(reconcile_sweep, "driving_trips", lambda *_args, **_kwargs: list(driving))
 
@@ -504,7 +569,7 @@ def _arrival_day_sweep(monkeypatch, tmp_path, *, meeting_start, meeting_end):
     real_meeting_blocks = reconcile_sweep.meeting_desired_blocks
     real_build_plan = reconcile_sweep.build_plan
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
-    monkeypatch.setattr(state, "read_config", lambda: {"home_address": "12 Example St"})
+    monkeypatch.setattr(state, "read_config_view", lambda: {"home_address": "12 Example St"})
     monkeypatch.setattr(
         trip_origin,
         "load_travel_schedule",
@@ -686,7 +751,7 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
     }
     monkeypatch.setattr(
         state,
-        "read_config",
+        "read_config_view",
         lambda: {
             "home_address": "12 Example St",
             "ev_planning": settings,
@@ -822,7 +887,7 @@ def test_invalid_ev_preferences_hold_drive_sweep_before_clients(monkeypatch, tmp
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
     monkeypatch.setattr(
         state,
-        "read_config",
+        "read_config_view",
         lambda: {
             "home_address": "Home",
             "ev_planning": {"schema_version": 99},
@@ -849,7 +914,7 @@ def test_no_home_sweep_protects_busy_events_from_airport_charging_extension(
     from reconcile import DesiredBlock
 
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
-    monkeypatch.setattr(state, "read_config", lambda: {})
+    monkeypatch.setattr(state, "read_config_view", lambda: {})
     monkeypatch.setattr(home_address, "read_current_home", lambda: None)
     now = _FrozenDatetime.now(UTC)
 

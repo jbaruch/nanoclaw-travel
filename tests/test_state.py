@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 
@@ -572,10 +573,7 @@ def test_v1_to_v2_migration_adds_connection_at_risk_marker(state_root: Path):
     assert loaded is not None
     assert loaded["schema_version"] == STATE_SCHEMA_VERSION
     assert loaded["phase_markers"]["connection_at_risk_fired"] is False
-    # Migration rewrote the file: re-read from disk and verify persisted.
-    raw = json.loads((state_root / "flight-12345.json").read_text())
-    assert raw["schema_version"] == STATE_SCHEMA_VERSION
-    assert raw["phase_markers"]["connection_at_risk_fired"] is False
+    assert json.loads((state_root / "flight-12345.json").read_text()) == v1_state
 
 
 def test_v1_to_v2_migration_idempotent_when_marker_present(state_root: Path):
@@ -662,10 +660,7 @@ def test_v2_to_v3_migration_adds_calendar_events(state_root: Path):
     assert loaded is not None
     assert loaded["schema_version"] == STATE_SCHEMA_VERSION
     assert loaded["calendar_events"] == {}
-    # Migration rewrote the file at the current version.
-    raw = json.loads((state_root / "flight-12345.json").read_text())
-    assert raw["schema_version"] == STATE_SCHEMA_VERSION
-    assert raw["calendar_events"] == {}
+    assert json.loads((state_root / "flight-12345.json").read_text()) == _v2_flight_state()
 
 
 def test_v2_to_v3_migration_idempotent_when_calendar_events_present(state_root: Path):
@@ -796,10 +791,7 @@ def test_v5_to_v6_migration_adds_gate_assignment_marker(state_root: Path):
     assert loaded is not None
     assert loaded["schema_version"] == STATE_SCHEMA_VERSION
     assert loaded["phase_markers"]["gate_assignment_fired"] is False
-    # Migration rewrote the file: re-read from disk and verify persisted.
-    raw = json.loads((state_root / "flight-12345.json").read_text())
-    assert raw["schema_version"] == STATE_SCHEMA_VERSION
-    assert raw["phase_markers"]["gate_assignment_fired"] is False
+    assert json.loads((state_root / "flight-12345.json").read_text()) == _v5_flight_state()
 
 
 def test_v5_to_v6_migration_idempotent_when_marker_present(state_root: Path):
@@ -833,10 +825,9 @@ def test_v5_to_v6_migration_scopes_phase_markers_by_filename(state_root: Path):
     (state_root / ACTIVE_FLIGHTS_FILE).write_text(
         json.dumps({"schema_version": 5, "flight_ids": [12345], "phase_markers": {"x": True}})
     )
-    read_active_flights()  # owner-path read migrates and rewrites at v6
+    assert read_active_flights() == [12345]
     raw = json.loads((state_root / ACTIVE_FLIGHTS_FILE).read_text())
-    assert raw["schema_version"] == STATE_SCHEMA_VERSION
-    assert "gate_assignment_fired" not in raw["phase_markers"]
+    assert raw == {"schema_version": 5, "flight_ids": [12345], "phase_markers": {"x": True}}
 
 
 def _v6_flight_state(**overrides) -> dict:
@@ -863,7 +854,7 @@ def test_v6_to_v7_flight_migration_bumps_version_snapshot_untouched(state_root: 
     # Snapshot carried through verbatim — no airport fields injected on migration.
     assert loaded["last_snapshot"] == {"code": "AA2414", "computed_status": "scheduled"}
     raw = json.loads((state_root / "flight-12345.json").read_text())
-    assert raw["schema_version"] == STATE_SCHEMA_VERSION
+    assert raw == _v6_flight_state()
 
 
 def test_v8_flight_migration_preserves_alert_state_without_seeding_traffic_gate(state_root: Path):
@@ -877,11 +868,13 @@ def test_v8_flight_migration_preserves_alert_state_without_seeding_traffic_gate(
     assert json.loads(path.read_text()) == old
     expected = {**old, "schema_version": STATE_SCHEMA_VERSION}
     assert read_flight_state(12345) == expected
-    assert json.loads(path.read_text()) == expected
+    assert json.loads(path.read_text()) == old
 
 
 @pytest.mark.parametrize("legacy_hold", [False, True])
-def test_v9_flight_migrates_only_legacy_quota_hold(state_root: Path, legacy_hold: bool):
+def test_v9_flight_normalizes_only_legacy_quota_hold_until_owner_write(
+    state_root: Path, legacy_hold: bool
+):
     state_root.mkdir(parents=True)
     old = _make_flight_state(
         schema_version=9,
@@ -895,13 +888,20 @@ def test_v9_flight_migrates_only_legacy_quota_hold(state_root: Path, legacy_hold
     path = state_root / "flight-12345.json"
     path.write_text(json.dumps(old), encoding="utf-8")
     before = path.read_bytes()
+    original_mtime = path.stat().st_mtime_ns
     assert read_flight_state_snapshot(12345) is None
     assert path.read_bytes() == before
 
     expected = {**old, "schema_version": 10}
     if legacy_hold:
         del expected["traffic_recheck"]
-    assert read_flight_state(12345) == expected
+    loaded = must(read_flight_state(12345))
+    assert loaded == expected
+    assert read_flight_state_snapshot(12345) is None
+    assert path.read_bytes() == before
+    assert path.stat().st_mtime_ns == original_mtime
+
+    write_flight_state(loaded)
     assert json.loads(path.read_bytes()) == expected
     assert read_flight_state_snapshot(12345) == expected
     migrated_mtime = path.stat().st_mtime_ns
@@ -921,6 +921,10 @@ def test_v9_index_migrates_without_touching_v9_config(state_root: Path):
     assert read_active_flights_snapshot() == []
     assert index.read_bytes() == index_before
     assert read_active_flights() == [12345, 67890]
+    assert index.read_bytes() == index_before
+    assert read_active_flights_snapshot() == []
+
+    write_active_flights([12345, 67890])
     assert json.loads(index.read_bytes()) == {"schema_version": 10, "flight_ids": [12345, 67890]}
     assert read_active_flights_snapshot() == [12345, 67890]
     assert read_config() == {"schema_version": 9, "home_address": "Fixture"}
@@ -944,12 +948,75 @@ def test_v9_malformed_records_are_not_rewritten(state_root: Path):
     assert flight.read_bytes() == flight_before
 
 
-def test_v9_migration_failed_replace_leaves_original_record(state_root: Path, monkeypatch):
+@pytest.mark.parametrize("artifact", ["index", "flight"])
+def test_legacy_read_cannot_overwrite_a_concurrent_owner_write(state_root, monkeypatch, artifact):
+    state_root.mkdir(parents=True)
+    read: Callable[[], list[int] | dict | None]
+    if artifact == "index":
+        path = state_root / ACTIVE_FLIGHTS_FILE
+        old = {"schema_version": 9, "flight_ids": [101]}
+        newer = {"flight_ids": [202]}
+        read = read_active_flights
+        expected_read = [101]
+
+        def publish():
+            write_active_flights([202])
+    else:
+        path = state_root / "flight-12345.json"
+        old = _make_flight_state(schema_version=9, traffic_recheck={"kind": "quota_hold"})
+        expected_read = {**old, "schema_version": STATE_SCHEMA_VERSION}
+        del expected_read["traffic_recheck"]
+        newer = _make_flight_state(code="XX202", last_snapshot={"dep_gate": "B2"})
+
+        def read_flight():
+            return read_flight_state(12345)
+
+        read = read_flight
+
+        def publish():
+            write_flight_state(newer)
+
+    path.write_text(json.dumps(old), encoding="utf-8")
+    read_text = Path.read_text
+
+    def read_then_publish(target, **kwargs):
+        captured = read_text(target, **kwargs)
+        if target == path:
+            publish()
+        return captured
+
+    # Suspend the reader after it has captured the old bytes. Resume it only
+    # after the normal writer has atomically published a newer record.
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", read_then_publish)
+        assert read() == expected_read
+
+    assert json.loads(path.read_bytes()) == {**newer, "schema_version": STATE_SCHEMA_VERSION}
+
+
+def test_future_flight_and_index_refuse_owner_reads_without_rewriting(state_root):
+    state_root.mkdir(parents=True)
+    index = state_root / ACTIVE_FLIGHTS_FILE
+    flight = state_root / "flight-12345.json"
+    future = STATE_SCHEMA_VERSION + 1
+    index.write_text(json.dumps({"schema_version": future, "flight_ids": [12345]}))
+    flight.write_text(json.dumps(_make_flight_state(schema_version=future)))
+    before = (index.read_bytes(), flight.read_bytes())
+
+    with pytest.raises(StateError, match=f"has schema_version {future}"):
+        read_active_flights()
+    with pytest.raises(StateError, match=f"has schema_version {future}"):
+        read_flight_state(12345)
+    assert (index.read_bytes(), flight.read_bytes()) == before
+
+
+def test_v10_owner_write_failed_replace_leaves_original_v9_record(state_root: Path, monkeypatch):
     state_root.mkdir(parents=True)
     path = state_root / "flight-12345.json"
     old = _make_flight_state(schema_version=9, traffic_recheck={"kind": "quota_hold"})
     path.write_text(json.dumps(old), encoding="utf-8")
     before = path.read_bytes()
+    normalized = must(read_flight_state(12345))
 
     def reject_replace(src, dst):
         assert dst == path
@@ -958,7 +1025,7 @@ def test_v9_migration_failed_replace_leaves_original_record(state_root: Path, mo
     with monkeypatch.context() as patch:
         patch.setattr(flight_state_module.os, "replace", reject_replace)
         with pytest.raises(OSError, match="fixture replacement failure"):
-            read_flight_state(12345)
+            write_flight_state(normalized)
     assert path.read_bytes() == before
     assert list(state_root.iterdir()) == [path]
     expected = {**old, "schema_version": 10}
@@ -1027,10 +1094,9 @@ def test_v2_to_v3_migration_scopes_calendar_events_by_filename(state_root: Path)
     (state_root / ACTIVE_FLIGHTS_FILE).write_text(
         json.dumps({"schema_version": 2, "flight_ids": [12345], "flight_id": 999})
     )
-    read_active_flights()  # owner-path read migrates and rewrites at v3
+    assert read_active_flights() == [12345]
     raw = json.loads((state_root / ACTIVE_FLIGHTS_FILE).read_text())
-    assert raw["schema_version"] == STATE_SCHEMA_VERSION
-    assert "calendar_events" not in raw
+    assert raw == {"schema_version": 2, "flight_ids": [12345], "flight_id": 999}
 
 
 def test_v1_to_v3_chained_migration_adds_both_keys(state_root: Path):
@@ -1335,9 +1401,9 @@ def test_read_flight_state_snapshot_skips_old_schema_without_migrating(state_roo
     assert read_flight_state_snapshot(12345) is None
     # File on disk unchanged — no v1→v2 migration performed by the reader.
     assert path.read_bytes() == before_bytes
-    # Sanity: the owner-side reader would have migrated and rewritten.
+    # The owner can normalize the record without publishing it.
     assert must(read_flight_state(12345))["phase_markers"]["connection_at_risk_fired"] is False
-    assert path.read_bytes() != before_bytes
+    assert path.read_bytes() == before_bytes
 
 
 def test_read_flight_state_snapshot_rejects_non_int_flight_id(state_root: Path):
