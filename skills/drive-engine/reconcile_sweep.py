@@ -162,6 +162,13 @@ class _SweepMaps:
 
     def _hold_google(self) -> None:
         self._google_held = True
+        # A route caller may already have cached None after rejecting a
+        # text-airport fallback, so refresh its quota status at the hold.
+        self.quota_unknown_pairs.update(
+            pair
+            for pair, estimate in self._estimates.items()
+            if estimate.source != "google" and _has_text_airport(pair)
+        )
         print("[drive-engine] Google Matrix quota held for this sweep", file=sys.stderr)
 
     def travel_time(self, origin: str, destination: str) -> TravelTime:
@@ -184,7 +191,9 @@ class _SweepMaps:
             if self._google_held:
                 # TomTom alone cannot prove no route while Google is withheld.
                 self.quota_unknown_pairs.add(key)
-                raise MapsError("SWEEP_QUOTA_HELD", "Routing unknown with Google held") from exc
+                status, message = "SWEEP_QUOTA_HELD", "Routing unknown with Google held"
+                self._failures[key] = (status, message, False)
+                raise MapsError(status, message, definitive_no_route=False) from exc
             # Share the exhausted attempt with other sweep callers, without
             # promoting an unknown result to no-route evidence.
             if isinstance(exc, MapsError):

@@ -648,7 +648,7 @@ def test_sweep_google_quota_holds_dispatch_even_when_backup_succeeds(monkeypatch
     maps = reconcile_sweep._SweepMaps(client)
     known = maps.travel_time(*cached)
 
-    for index, pair in enumerate((refused, refused, later)):
+    for index, pair in enumerate((refused, refused, later, later)):
         if backup == "success":
             assert maps.travel_time(*pair).source == "tomtom"
         else:
@@ -665,10 +665,7 @@ def test_sweep_google_quota_holds_dispatch_even_when_backup_succeeds(monkeypatch
     assert maps.travel_time(*cached) is known
     expected = [("google", cached), ("google", refused)]
     if backup != "missing":
-        expected.append(("tomtom", refused))
-        if backup != "success":
-            expected.append(("tomtom", refused))
-        expected.append(("tomtom", later))
+        expected.extend([("tomtom", refused), ("tomtom", later)])
     assert calls == expected
     assert client.distance_matrix_attempts == 2
     if backup == "success":
@@ -680,8 +677,64 @@ def test_sweep_google_quota_holds_dispatch_even_when_backup_succeeds(monkeypatch
         assert client.distance_matrix_attempts == 2
     # Drive's hold must not change a raw caller's provider selection.
     assert client.travel_time(*refused).source == "google"
-    assert reconcile_sweep._SweepMaps(client).travel_time(*refused).source == "google"
-    assert client.distance_matrix_attempts == 4
+    next_sweep = reconcile_sweep._SweepMaps(client)
+    for pair in (refused, later):
+        assert next_sweep.travel_time(*pair).source == "google"
+    assert not next_sweep.quota_unknown_pairs
+    assert client.distance_matrix_attempts == 5
+
+
+def test_sweep_quota_marks_cached_airport_fallback_without_dispatch(monkeypatch):
+    import maps_client
+
+    calls = []
+    fallback = ("venue", "SFO airport")
+    proven = ("venue", "OAK airport")
+    refused = ("venue", "offsite")
+
+    def matrix(url, _timeout):
+        query = parse_qs(urlsplit(url).query)
+        pair = (query["origins"][0], query["destinations"][0])
+        calls.append(("google", pair))
+        if pair == refused:
+            return {"status": "OVER_QUERY_LIMIT"}
+        if pair == fallback and calls.count(("google", pair)) == 1:
+            return {"status": "UNKNOWN_ERROR"}
+        element = {"status": "OK", "duration": {"value": 300}, "distance": {"value": 950}}
+        return {"status": "OK", "rows": [{"elements": [element]}]}
+
+    class Backup(maps_client.TomTomClient):
+        def travel_time(self, origin, destination):
+            calls.append(("tomtom", (origin, destination)))
+            return TravelTime(360, None, 1, 950, origin, destination, "tomtom")
+
+    monkeypatch.setattr(maps_client, "_get_json", matrix)
+    client = maps_client.MapsClient("offline", tomtom=Backup("offline"))
+    maps = reconcile_sweep._SweepMaps(client)
+    route = make_route(maps)
+    assert route(*fallback) is None
+    assert route(*proven) == timedelta(seconds=300)
+    assert not maps.quota_unknown_pairs
+
+    assert route(*refused) == timedelta(seconds=360)
+    # The route closure already cached None, so this hit does not call travel_time.
+    assert route(*fallback) is None
+    assert maps.quota_unknown_pairs == {fallback}
+    assert maps.travel_time(*fallback).source == "tomtom"
+    assert maps.travel_time(*proven).source == "google"
+    assert route(*proven) == timedelta(seconds=300)
+
+    next_sweep = reconcile_sweep._SweepMaps(client)
+    assert make_route(next_sweep)(*fallback) == timedelta(seconds=300)
+    assert not next_sweep.quota_unknown_pairs
+    assert calls == [
+        ("google", fallback),
+        ("tomtom", fallback),
+        ("google", proven),
+        ("google", refused),
+        ("tomtom", refused),
+        ("google", fallback),
+    ]
 
 
 @pytest.mark.parametrize(
