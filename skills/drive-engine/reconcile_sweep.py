@@ -1875,9 +1875,13 @@ def _run_sweep() -> dict:
     route = make_route(maps, cache=route_cache, distances=route_distances)
 
     # --- flight sources: byAir records + TripIt segments (R2 union) ---
-    records = [
-        record for fid in read_active_flights() if (record := read_flight_state(fid)) is not None
-    ]
+    records = []
+    for fid in read_active_flights():
+        record = read_flight_state(fid)
+        if record is None:
+            # An incomplete view of indexed flights could orphan-delete their drives.
+            raise FileNotFoundError(f"Active flight {fid} is missing flight-{fid}.json")
+        records.append(record)
     tripit_flights = flights_from_schedule(schedule)
 
     # Known flight designators from the whole itinerary (both sources) — the

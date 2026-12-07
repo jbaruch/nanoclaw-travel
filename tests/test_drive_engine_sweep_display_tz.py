@@ -44,7 +44,7 @@ import state  # noqa: E402
 import trip_origin  # noqa: E402
 from calendar_apply import build_create_args, build_patch_args  # noqa: E402
 from operator_tz import OperatorTz  # noqa: E402
-from reconcile import ReconcilePlan  # noqa: E402
+from reconcile import DesiredBlock, ReconcilePlan  # noqa: E402
 
 
 class _FrozenDatetime(datetime):
@@ -66,7 +66,7 @@ class _EmptyFetcher:
         return []
 
 
-def _stub_live_clients(monkeypatch, reader, state_dir: Path) -> dict:
+def _stub_live_clients(monkeypatch, reader, state_dir: Path, *, stub_flight_state=True) -> dict:
     """Stub every live dependency of `_run_sweep`; return the capture dict."""
     captured: dict = {}
 
@@ -84,8 +84,9 @@ def _stub_live_clients(monkeypatch, reader, state_dir: Path) -> dict:
     # at call time.
     monkeypatch.setattr(operator_tz, "read_operator_tz", reader)
     monkeypatch.setattr(state, "read_config", lambda: {"home_address": "12 Example St"})
-    monkeypatch.setattr(state, "read_active_flights", lambda: [])
-    monkeypatch.setattr(state, "read_flight_state", lambda _flight_id: None)
+    if stub_flight_state:
+        monkeypatch.setattr(state, "read_active_flights", lambda: [])
+        monkeypatch.setattr(state, "read_flight_state", lambda _flight_id: None)
     monkeypatch.setattr(trip_origin, "load_travel_schedule", lambda: [])
     monkeypatch.setattr(skip_state, "load_active_skips", lambda _now: {})
 
@@ -140,6 +141,72 @@ def _stub_live_clients(monkeypatch, reader, state_dir: Path) -> dict:
         reconcile_sweep, "finish_sweep", lambda *_args, **_kwargs: {"wake_agent": False, "data": {}}
     )
     return captured
+
+
+@pytest.mark.parametrize(
+    ("flight_ids", "record", "error"),
+    [
+        pytest.param([109], None, "Active flight 109 is missing flight-109.json", id="missing"),
+        pytest.param([109], "{", "not valid JSON", id="corrupt"),
+        pytest.param([109], '{"schema_version": 10}', "has schema_version 10", id="future"),
+        pytest.param([], None, None, id="explicit-empty-index"),
+    ],
+)
+def test_sweep_reconciles_airport_block_only_with_complete_indexed_state(
+    monkeypatch, tmp_path, capsys, flight_ids, record, error
+):
+    real_build, real_finish = reconcile_sweep.build_plan, reconcile_sweep.finish_sweep
+    flight_state_dir = tmp_path / "flight-assist"
+    flight_state_dir.mkdir()
+    monkeypatch.setenv("FLIGHT_ASSIST_STATE_DIR", str(flight_state_dir))
+    monkeypatch.delenv("DRIVE_ENGINE_SHADOW", raising=False)
+    _stub_live_clients(monkeypatch, lambda: None, tmp_path, stub_flight_state=False)
+    (flight_state_dir / "active-flights.json").write_text(
+        json.dumps({"schema_version": 9, "flight_ids": flight_ids}), encoding="utf-8"
+    )
+    if record is not None:
+        (flight_state_dir / "flight-109.json").write_text(record, encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in flight_state_dir.iterdir()}
+
+    now = _FrozenDatetime.now(UTC)
+    block = DesiredBlock(
+        "XX109-JFK-BNA-20260911T1700Z",
+        "airport_departure",
+        "Drive to JFK",
+        now + timedelta(hours=1),
+        now + timedelta(hours=2),
+        "12 Example St",
+        "JFK",
+        3600,
+        now + timedelta(hours=2),
+    )
+    event = {**build_create_args(block, calendar_id="primary"), "id": "existing-airport-drive"}
+    deleted = []
+
+    class Calendar:
+        def find_events(self, _arguments):
+            return {"items": [event]}
+
+        def delete_event(self, arguments):
+            deleted.append(arguments["event_id"])
+
+    monkeypatch.setattr(google_calendar_client, "GoogleCalendarClient", Calendar)
+    monkeypatch.setattr(reconcile_sweep, "build_plan", real_build)
+    monkeypatch.setattr(reconcile_sweep, "finish_sweep", real_finish)
+
+    assert reconcile_sweep.main() == 0
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    if error is None:
+        assert deleted == ["existing-airport-drive"]
+        assert "error" not in payload["data"]
+    else:
+        assert deleted == []
+        assert payload["wake_agent"] is False
+        assert error in payload["data"]["error"]
+        assert "flight-109.json" in payload["data"]["error"]
+        assert "failed, no wake" in output.err
+    assert {path.name: path.read_bytes() for path in flight_state_dir.iterdir()} == before
 
 
 def test_sweep_passes_the_operator_zone_to_the_meeting_planner(monkeypatch, tmp_path):
