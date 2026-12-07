@@ -307,7 +307,8 @@ Each entry's fields:
 
 ## Read-only airport parking input
 
-Contract: flight-assist-airport-parking-read-v2
+Contract: flight-assist-airport-parking-read-v1
+Reader compatibility: flight-assist-airport-parking-read-v2
 
 The private NanoClaw Host airport parking producer may read these files in the
 current verified owner's flight-assist state, only after the matching Host
@@ -336,13 +337,14 @@ sole writer.
 This read supplies trip timing and identity evidence only. It does not enroll a
 vehicle, grant a provider call, authorize any notice, or enable the producer.
 
-Version 0.3.40 publishes the v2 read contract only. Flight Assist still writes
-schema 9. Install this contract and deploy and verify the Host dual reader
-against its v2 marker before enabling any schema-10 writer, including owner
-reads that migrate files on disk. The previous v1 marker does not establish
-schema-10 compatibility. Files migrate independently, so keep dual acceptance
-until no schema-9 index or flight records remain. Config stays at schema 9
-throughout.
+Version 0.3.40 declares v2 reader compatibility without changing the writer.
+Flight Assist still writes schema 9, and the single v1 contract marker keeps
+the incumbent Host reader supported for that state. The separate v2 declaration
+does not make the incumbent reader compatible with schema 10. Install this
+contract and deploy and verify the Host dual reader against the v2 declaration
+before enabling any schema-10 writer, including owner reads that migrate files
+on disk. Files migrate independently, so keep dual acceptance until no schema-9
+index or flight records remain. Config stays at schema 9 throughout.
 
 ## Atomic Writes
 
