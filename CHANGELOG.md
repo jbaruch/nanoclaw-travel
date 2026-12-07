@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.42 — 2026-12-07
+
+- Stop retrying Google Distance Matrix within a Drive Engine sweep after an explicit quota refusal, and skip unnecessary routes for virtual, all-day, declined, or cancelled calendar rows. Preserve the existing calendar plan when fallback cannot resolve a trip.
+
 ### Fixed
 
 - Keep Drive Engine planning with read-only Flight Assist config 8 or 9. Unsupported config still holds the sweep, with separate recovery guidance for config and synced flight state.
