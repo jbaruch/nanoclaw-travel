@@ -553,6 +553,7 @@ def build_plan(
     boarding_present: Callable | None = None,
     lodging_blocks: list[DesiredBlock] | None = None,
     held: list[HeldLeg] | None = None,
+    active_index_unavailable: bool = False,
     itinerary: Itinerary | None = None,
     postarrival_meetings: list[PostarrivalMeeting] | None = None,
     adjust_drives: Callable[
@@ -575,7 +576,10 @@ def build_plan(
     (#335); without it the engine builds one from these flights.
     """
     normalized = normalize_flights(flight_records, resolve_airport, tripit_flights)
-    retained = _unreadable_flight_holds(list(normalized.unreadable), current_blocks)
+    unreadable = list(normalized.unreadable)
+    if active_index_unavailable:
+        unreadable.append((_INDEX_UNAVAILABLE, None))
+    retained = _unreadable_flight_holds(unreadable, current_blocks)
     if itinerary is None:
         itinerary = itinerary_for(
             merge_flights(normalized.flights),
@@ -665,6 +669,19 @@ def build_plan(
         held=result.held,
         origin_sources=result.origin_sources,
     )
+
+
+_FLIGHT_STATE_RECOVERY = (
+    "Wait for the next sync-tripit sync. If the state remains stale, follow "
+    "'Diagnose a failed precheck run' in skills/sync-tripit/SKILL.md."
+)
+_INDEX_UNAVAILABLE = (
+    f"active-flights.json is missing or has an unsupported version. {_FLIGHT_STATE_RECOVERY}"
+)
+_CONFIG_RECOVERY = (
+    "Have the Flight Assist owner check config.json permissions or restore a known-good "
+    "compatible config. If a newer version wrote it, upgrade the co-shipped Travel plugin."
+)
 
 
 _AIRPORT_KINDS = frozenset({"airport_departure", "airport_arrival", "airport_transfer"})
@@ -1831,9 +1848,10 @@ def _run_sweep() -> dict:
     from skip_state import load_active_skips
     from state import (
         MAX_LIVE_ORIGIN_AGE_MINUTES,
-        read_active_flights,
-        read_config,
-        read_flight_state,
+        StateError,
+        read_active_flights_index_snapshot,
+        read_config_snapshot,
+        read_flight_state_snapshot,
     )
     from trip_origin import (
         flight_summaries,
@@ -1844,7 +1862,12 @@ def _run_sweep() -> dict:
     )
 
     now = datetime.now(UTC)
-    config = read_config() or {}
+    try:
+        config = read_config_snapshot()
+        if config is None:
+            raise StateError("config.json has an unsupported version")
+    except (OSError, StateError) as exc:
+        raise StateError(f"{exc}. {_CONFIG_RECOVERY}") from exc
     if "ev_planning" in config:
         from ev_preferences import validate_ev_preferences
 
@@ -1875,9 +1898,18 @@ def _run_sweep() -> dict:
     route = make_route(maps, cache=route_cache, distances=route_distances)
 
     # --- flight sources: byAir records + TripIt segments (R2 union) ---
-    records = [
-        record for fid in read_active_flights() if (record := read_flight_state(fid)) is not None
-    ]
+    records = []
+    try:
+        active_ids = read_active_flights_index_snapshot()
+        for fid in active_ids or ():
+            record = read_flight_state_snapshot(fid)
+            if record is None:
+                raise StateError(
+                    f"Active flight {fid}: flight-{fid}.json is missing or unsupported"
+                )
+            records.append(record)
+    except (OSError, StateError) as exc:
+        raise StateError(f"{exc}. {_FLIGHT_STATE_RECOVERY}") from exc
     tripit_flights = flights_from_schedule(schedule)
 
     # Known flight designators from the whole itinerary (both sources) — the
@@ -2172,6 +2204,7 @@ def _run_sweep() -> dict:
         current_blocks=current_blocks,
         route=route,
         tripit_flights=tripit_flights,
+        active_index_unavailable=active_ids is None,
         boarding_present=boarding_present,
         now=now,
         schedule=schedule,
@@ -2202,6 +2235,9 @@ def _run_sweep() -> dict:
         display_zone=operator_zone,
         now=now,
     )
+    if active_ids is None and any(block.kind in _AIRPORT_KINDS for block in current_blocks):
+        print(f"[drive-engine] {_INDEX_UNAVAILABLE}", file=sys.stderr)
+        payload["data"]["flight_index_warning"] = _INDEX_UNAVAILABLE
     payload["data"]["origin_sources"] = list(result.origin_sources)
     payload["data"]["distance_matrix_attempts"] = raw_maps.distance_matrix_attempts
     return payload

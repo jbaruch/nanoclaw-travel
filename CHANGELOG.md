@@ -1,5 +1,13 @@
 # Changelog
 
+### Fixed
+
+- Keep Drive Engine planning with read-only Flight Assist config 8 or 9. Unsupported config still holds the sweep, with separate recovery guidance for config and synced flight state.
+
+## 0.3.41 — 2026-12-07
+
+- Keep managed airport drives when the active flight index points to a missing flight file. Defer calendar reconciliation until the source is complete.
+
 ## 0.3.40 — 2026-12-07
 
 - Publish the read-only Host airport-parking contract for mixed schema-9 and schema-10 flight state. Config stays at schema 9, and this release does not change the writer or runtime.

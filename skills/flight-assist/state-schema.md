@@ -83,7 +83,7 @@ Owner reader/writer contract:
 - All owner entry points, including migration, set-home and calendar reconciliation, atomically replace state through an exclusive same-directory temporary file with mode `0600` established before writing private bytes. Replacement failure preserves the previous file and cleans only that temporary file.
 - Config 7→8 migration preserves all prior fields and makes no mapping/measurement claim. Main root-version rules and all existing flight gates remain; shared optional input does not interrupt flight polling.
 
-Config 8→9 is an additive owner migration preserving every prior field. Only `config.json` uses `CONFIG_SCHEMA_VERSION`; active-flight and per-flight records use `STATE_SCHEMA_VERSION`. The same owner read/write APIs serve every config consumer. Install the updated co-shipped readers and retire old active agents before the first config-9 write; an old owner refuses version 9 rather than downgrading it. Unsupported future config versions retain the strict refusal behavior. No new file or config writer is introduced.
+Config 8→9 is an additive owner migration preserving every prior field. Only `config.json` uses `CONFIG_SCHEMA_VERSION`; active-flight and per-flight records use `STATE_SCHEMA_VERSION`. The Drive sweep uses `read_config_snapshot()`, which reads config versions 8 and 9 without modifying the file. Either version uses the same default when the optional venue radius is absent. The snapshot reader returns an empty config only when the file is absent and `None` for an unsupported version. An unreadable or unsupported config holds the sweep. Have the Flight Assist owner check permissions or restore a known-good compatible config, or upgrade the co-shipped Travel plugin if a newer version wrote it. TripIt sync does not repair config. Install the updated co-shipped readers and retire old active agents before the first config-9 write; an old owner refuses version 9 rather than downgrading it. No new file or config writer is introduced.
 
 ### `active-flights.json`
 
@@ -100,6 +100,13 @@ Fields:
 
 - `schema_version` (int, required) — currently `9`
 - `flight_ids` (list of int, required) — every flight the precheck should poll
+
+Drive uses `read_active_flights_index_snapshot()` to distinguish an accepted empty
+index (`[]`) from an absent or unsupported index (`None`). Only the accepted index
+authorizes orphan cleanup of airport drives. TripIt planning continues when the
+index is absent or unsupported. An indexed flight with no accepted snapshot
+stops the sweep before calendar changes. The existing `read_active_flights_snapshot()`
+continues to return `[]` for absent and unsupported indexes.
 
 ### `sync-health.json` — sync failure counters (#326)
 
