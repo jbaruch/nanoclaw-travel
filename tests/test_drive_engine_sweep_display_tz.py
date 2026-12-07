@@ -1222,6 +1222,7 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
         (True, "address"),
         (True, "check-in day"),
         (True, "missing verdict and Maps error"),
+        (True, "anchor appointment"),
         (True, "new first stop"),
         (True, "same-hotel Maps error"),
     ],
@@ -1350,18 +1351,25 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         monkeypatch.setattr(reconcile_sweep, "load_verdicts", lambda _: {})
         fail_outbound = True
         expected = [(home, hotel)]
-    elif change == "new first stop":
+    elif change in ("anchor appointment", "new first stop"):
+        at_anchor = change == "anchor appointment"
         events.insert(
             0,
             {
                 "id": "first-stop",
-                "summary": "Off-site appointment",
-                "location": first_stop,
+                "summary": "Hotel appointment" if at_anchor else "Off-site appointment",
+                "location": hotel if at_anchor else first_stop,
                 "start": {"dateTime": "2026-09-12T13:00:00Z"},
                 "end": {"dateTime": "2026-09-12T13:45:00Z"},
             },
         )
-        expected = [(home, hotel), (hotel, first_stop), (first_stop, hotel)]
+        # Trip membership still probes the venues, but an anchor appointment
+        # must not force a fresh home-to-hotel classification.
+        expected = (
+            [(hotel, hotel), (hotel, room)]
+            if at_anchor
+            else [(home, hotel), (hotel, first_stop), (first_stop, hotel)]
+        )
     elif change == "same-hotel Maps error":
         schedule.extend(
             [

@@ -232,15 +232,17 @@ def _no_meeting_drives(
     events: list[dict],
     attendances: tuple[Attendance, ...],
     venue_near: frozenset[tuple[str, str]],
+    *,
+    anchor_for: Callable[[datetime], tuple[str | None, str | None]],
 ) -> bool:
     """Whether current meeting inputs rule out a new lodging stop.
 
-    One on-site attendance group needs neither anchor legs nor bridges. Be
-    conservative otherwise: an outside event can create a bridge even when
-    the other event is an exact on-site alias.
+    Scan excludes appointments at the current anchor from drives and bridges.
+    One on-site attendance group also needs neither. Be conservative otherwise:
+    an outside event can create a bridge even next to an exact on-site alias.
     """
     from conference_attendance import attendance_for
-    from scan import _is_virtual, _parse_event
+    from scan import _at_anchor, _is_virtual, _parse_event
 
     group = None
     for raw in events:
@@ -255,6 +257,7 @@ def _no_meeting_drives(
             or event.end is None
             or not event.location
             or _is_virtual(event.location)
+            or _at_anchor(event, anchor_for)
         ):
             continue
         matched = attendance_for(
@@ -2066,7 +2069,7 @@ def _run_sweep() -> dict:
             route_cache=route_cache,
             verdicts=sweep_verdicts,
             admission=admission
-            if trips and _no_meeting_drives(events, attendances, venue_near)
+            if trips and _no_meeting_drives(events, attendances, venue_near, anchor_for=anchor_for)
             else None,
             contexts=context_from_blocks(trips, attendance_blocks),
         )
