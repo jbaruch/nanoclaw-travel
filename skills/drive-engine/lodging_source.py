@@ -737,6 +737,7 @@ def lodging_desired_blocks(
     trips: list[DriveTrip],
     *,
     route: RouteFn,
+    classification_route: RouteFn | None = None,
     home_address: str | None,
     verdicts: dict[str, TripVerdict],
     contexts: dict[str, TripContext] | None = None,
@@ -762,6 +763,7 @@ def lodging_desired_blocks(
     plans: list[TripPlan] = []
     held: list[HeldLeg] = []
     contexts = contexts or {}
+    route_for_absorption = classification_route or route
 
     def hold(trip: DriveTrip, kind: str, when: datetime | None, reason: str) -> None:
         skipped.append(reason)
@@ -874,7 +876,7 @@ def lodging_desired_blocks(
                     else None
                 )
                 if direct_out is None:
-                    direct_out = route(home_address, out.venue)
+                    direct_out = route_for_absorption(home_address, out.venue)
             if out is not None and direct_out is None:
                 skipped.append(
                     f"lodging {trip.key} outbound: home→{out.label} route failed — "
@@ -922,7 +924,7 @@ def lodging_desired_blocks(
                     else None
                 )
                 if direct_home is None:
-                    direct_home = route(released.venue, home_address)
+                    direct_home = route_for_absorption(released.venue, home_address)
                 if direct_home is None:
                     skipped.append(
                         f"lodging {trip.key} return: {released.label}→home route failed — "

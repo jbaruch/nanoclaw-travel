@@ -33,6 +33,7 @@ import os
 import re
 import sys
 import traceback
+import urllib.error
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -54,8 +55,8 @@ from engine import AirportInfo, build_reconcile_plan, itinerary_for  # noqa: E40
 from airport_facts_cache import StaticAirport, load_static_facts, store_static_facts  # noqa: E402
 from attendance_source import attendance_desired_blocks  # noqa: E402
 from block_codec import ParsedBlock, canonical_flight_key, parse_block  # noqa: E402
-from calendar_apply import apply_plan  # noqa: E402
-from drive_decision import load_verdicts, mark_asked, prune, record_drive_time  # noqa: E402
+from calendar_apply import ApplyResult, apply_plan  # noqa: E402
+from drive_decision import VERDICT_FLY, load_verdicts, mark_asked, prune, record_drive_time  # noqa: E402
 from flight_identity import DEFAULT_IDENTITY_TOLERANCE, Flight, MergedFlight, merge_flights  # noqa: E402
 from flight_mask import flight_codes, is_flight_event, known_flight_codes  # noqa: E402
 from itinerary import (  # noqa: E402
@@ -92,6 +93,7 @@ from unplanned_notices import due_notices  # noqa: E402
 
 if TYPE_CHECKING:
     from conference_attendance import Attendance
+    from lodging_source import TripPlan
     from maps_client import MapsClient, TravelTime
 
 RouteFn = Callable[[str, str], "timedelta | None"]
@@ -149,12 +151,18 @@ _DELAY_FRESHNESS_WINDOW = timedelta(hours=24)
 
 
 class _SweepMaps:
-    """Share Google estimates and definitive no-route failures for one sweep."""
+    """Share directed-pair evidence and hold Google quota for one sweep."""
 
     def __init__(self, maps: MapsClient):
         self._maps = maps
         self._google: dict[tuple[str, str], TravelTime] = {}
         self._no_routes: dict[tuple[str, str], tuple[str, str]] = {}
+        self._google_held = False
+        self.quota_unknown_pairs: set[tuple[str, str]] = set()
+
+    def _hold_google(self) -> None:
+        self._google_held = True
+        print("[drive-engine] Google Matrix quota held for this sweep", file=sys.stderr)
 
     def travel_time(self, origin: str, destination: str) -> TravelTime:
         from maps_client import MapsError
@@ -166,27 +174,47 @@ class _SweepMaps:
             status, message = self._no_routes[key]
             raise MapsError(status, message, definitive_no_route=True)
         try:
-            estimate = self._maps.travel_time(origin, destination)
-        except MapsError as exc:
-            if exc.definitive_no_route:
+            if self._google_held:
+                estimate = self._maps.travel_time(origin, destination, skip_provider="google")
+            else:
+                estimate = self._maps.travel_time(
+                    origin, destination, on_google_quota=self._hold_google
+                )
+        except (MapsError, urllib.error.URLError, TimeoutError) as exc:
+            if self._google_held:
+                # TomTom alone cannot prove no route while Google is withheld.
+                self.quota_unknown_pairs.add(key)
+                raise MapsError("SWEEP_QUOTA_HELD", "Routing unknown with Google held") from exc
+            if isinstance(exc, MapsError) and exc.definitive_no_route:
                 self._no_routes[key] = (exc.status, exc.message)
             raise
-        # A fallback answer must not prevent the other caller's Google attempt.
-        # Each caller still decides what evidence to admit.
+        # Keep admission and caching separate: a backup estimate is not a
+        # Google cache hit, and it cannot ground a text-airport drive.
         if estimate.source == "google":
             self._google[key] = estimate
+        elif self._google_held and _has_text_airport(key):
+            self.quota_unknown_pairs.add(key)
+        else:
+            self.quota_unknown_pairs.discard(key)
         return estimate
 
 
+def _has_text_airport(pair: tuple[str, str]) -> bool:
+    return any(_TEXT_AIRPORT.fullmatch(place) for place in pair)
+
+
 def attendance_nearby(
-    events: list[dict], attendances, maps, radius_meters: int
+    events: list[dict],
+    attendances,
+    maps,
+    radius_meters: int,
+    *,
+    quota_unknown: Callable[[tuple[str, str]], bool] | None = None,
 ) -> frozenset[tuple[str, str]]:
     """(venue, location) pairs of in-window row-2 events whose driving distance
     from the venue is within `radius_meters`: another room of the same venue
     (#373). Uses the Distance Matrix the sweep already routes with; each pair
     is asked once per sweep, and an unroutable pair is simply not near."""
-    import urllib.error
-
     from maps_client import MapsError
     from scan import _is_virtual, _parse_event
 
@@ -223,6 +251,8 @@ def attendance_nearby(
                     "drive-engine: venue distance unavailable; exact labels remain in use",
                     file=sys.stderr,
                 )
+                meters = None
+            if quota_unknown is not None and quota_unknown(pair):
                 meters = None
             asked[pair] = isinstance(meters, (int, float)) and 0 <= meters <= radius_meters
     return frozenset(pair for pair, near in asked.items() if near)
@@ -289,8 +319,6 @@ def make_route(
     (`_SWEEP_MAPS_TIMEOUT_SECONDS`) — a hung provider fails the single leg (cached
     as None) rather than stalling the sweep.
     """
-    import urllib.error
-
     from maps_client import MapsError
 
     memo: dict[tuple[str, str], timedelta | None] = {} if cache is None else cache
@@ -304,9 +332,7 @@ def make_route(
         except (MapsError, urllib.error.URLError, TimeoutError):
             memo[key] = None
             return None
-        if tt.source != "google" and (
-            _TEXT_AIRPORT.fullmatch(origin) or _TEXT_AIRPORT.fullmatch(destination)
-        ):
+        if tt.source != "google" and _has_text_airport(key):
             # The backup geocoded "SFO airport" as the town of Airport, MO (#334).
             # A text airport is trusted from the primary only; the leg is held.
             print(
@@ -543,6 +569,7 @@ def build_plan(
     meeting_blocks: list[DesiredBlock],
     current_blocks: list[ParsedBlock],
     route: RouteFn,
+    classification_route: RouteFn | None = None,
     now: datetime,
     schedule: list[dict] | None = None,
     home_address: str | None = None,
@@ -642,6 +669,7 @@ def build_plan(
         airport_info=normalized.airport_info,
         current_blocks=current_blocks,
         route=route,
+        classification_route=classification_route,
         schedule=schedule,
         home_address=home_address,
         home_airports=home_airports,
@@ -1065,8 +1093,6 @@ def _boarding_block_end_times(calendar, find_events_args, items, byair_calendar_
     suppress the only 'head to the gate' signal silently)."""
     if not byair_calendar_id:
         return []
-    import urllib.error
-
     from google_calendar_client import GoogleCalendarError
 
     try:
@@ -1713,32 +1739,26 @@ def _plan_lodging_legs(
     verdicts: dict | None = None,
     admission: RouteAdmission | None = None,
     classification: Mapping[DriveTrip, timedelta | None] | None = None,
+    pending_verdicts: list[TripPlan] | None = None,
+    classification_route: RouteFn | None = None,
 ) -> tuple[list[DesiredBlock], list[str], list[str], list[DesiredBlock], list[HeldLeg]]:
     """Plan the getting-there legs of every flight-less trip. The I/O half.
 
     Returns `(blocks, skipped, questions, kept_meeting_blocks, held)`, `held`
     the legs that exist but could not be computed this sweep (#334).
     `lodging_source` decides; this function supplies it the stored verdicts and
-    writes back what it decided, keeping the verdict-store reads and writes out
-    of the pure module.
+    writes back what it decided, or stages the writes until the sweep knows it
+    has a complete plan.
 
     `kept_meeting_blocks` is the meeting side minus every local drive an outer
     leg absorbed — the hotel→venue drive the operator never makes because the
     outbound went straight to the venue. Reconciling both would plan two drives
     for one journey and leave the absorbed one on the calendar forever.
-
-    The ask is stamped here, as the question is handed to the payload rather
-    than after the operator sees it — a notice the agent drops is a question
-    lost until the verdict expires. Stamping later would instead re-ask every
-    sweep until an answer arrived, and the nag is the worse failure (#49).
     """
-    # Drop verdicts whose trips are over first, so the store does not grow
-    # without bound on a sweep that finds no drive trip at all. Idempotent: an
-    # already-clean store is not rewritten.
-    prune(now)
-
     trips = find_drive_trips(schedule, now=now, window=SWEEP_WINDOW)
     if not trips:
+        if pending_verdicts is None:
+            _persist_lodging_verdicts([], now=now)
         return [], [], [], meeting_blocks, []
 
     if verdicts is None:
@@ -1746,6 +1766,7 @@ def _plan_lodging_legs(
     blocks, skipped, plans, held = lodging_desired_blocks(
         trips,
         route=route,
+        classification_route=classification_route,
         home_address=home,
         verdicts=verdicts,
         contexts=context_from_blocks(trips, meeting_blocks),
@@ -1754,19 +1775,13 @@ def _plan_lodging_legs(
         classification=classification,
     )
 
-    questions: list[str] = []
+    if pending_verdicts is None:
+        _persist_lodging_verdicts(plans, now=now)
+    else:
+        pending_verdicts.extend(plans)
+    questions = [plan.ask for plan in plans if plan.ask is not None]
     absorbed: set[tuple[str, str]] = set()
     for plan in plans:
-        record_drive_time(
-            plan.trip.key,
-            verdict=plan.verdict,
-            drive_seconds=plan.drive_seconds,
-            expires=plan.trip.expires,
-            now=now,
-        )
-        if plan.ask is not None:
-            mark_asked(plan.trip.key, now=now)
-            questions.append(plan.ask)
         absorbed.update(plan.subsumed)
 
     deferred = {leg.key for leg in held}
@@ -1779,6 +1794,22 @@ def _plan_lodging_legs(
     for identity, kind in sorted(absorbed):
         skipped.append(f"meeting {identity} {kind}: absorbed into the trip's own drive")
     return blocks, skipped, questions, kept, held
+
+
+def _persist_lodging_verdicts(plans: list[TripPlan], *, now: datetime) -> None:
+    # Keep pruning even on complete sweeps with no trips. Stamp asks as they
+    # are handed to the payload so the next sweep does not repeat them (#49).
+    prune(now)
+    for plan in plans:
+        record_drive_time(
+            plan.trip.key,
+            verdict=plan.verdict,
+            drive_seconds=plan.drive_seconds,
+            expires=plan.trip.expires,
+            now=now,
+        )
+        if plan.ask is not None:
+            mark_asked(plan.trip.key, now=now)
 
 
 def _calendar_busy_windows(events: list) -> list[tuple[datetime, datetime]] | None:
@@ -1830,8 +1861,6 @@ def _run_sweep() -> dict:
     propagates to `main()`'s fail-closed boundary. Split out from `main()` so the
     outer-boundary contract (error payload vs. work payload) is unit-testable
     without the live I/O clients (#172)."""
-    import urllib.error
-
     _on_path("flight-assist")
     _on_path("travel-core")
 
@@ -1844,7 +1873,7 @@ def _run_sweep() -> dict:
     from home_address import HomeAddressError, read_current_home
     from maps_client import MapsClient
     from operator_tz import read_operator_tz
-    from scan import MeetingClass, scan
+    from scan import MeetingClass, _is_virtual, _parse_event, scan
     from skip_state import load_active_skips
     from state import (
         MAX_LIVE_ORIGIN_AGE_MINUTES,
@@ -1896,6 +1925,20 @@ def _run_sweep() -> dict:
     route_distances: dict[tuple[str, str], float] = {}
     route_cache: dict[tuple[str, str], timedelta | None] = {}
     route = make_route(maps, cache=route_cache, distances=route_distances)
+    membership_unknown = False
+
+    def flag_missing_classification(pair: tuple[str, str]) -> bool:
+        nonlocal membership_unknown
+        if pair not in maps.quota_unknown_pairs:
+            return False
+        membership_unknown = True
+        return True
+
+    def classification_route(origin: str, destination: str) -> timedelta | None:
+        drive = route(origin, destination)
+        if drive is None:
+            flag_missing_classification((origin, destination))
+        return drive
 
     # --- flight sources: byAir records + TripIt segments (R2 union) ---
     records = []
@@ -2063,7 +2106,9 @@ def _run_sweep() -> dict:
         radius = config.get("venue_radius_meters", DEFAULT_VENUE_RADIUS_METERS)
         if isinstance(radius, bool) or not isinstance(radius, int) or radius < 0:
             raise ValueError("venue_radius_meters must be a non-negative integer; repair config")
-        venue_near = attendance_nearby(events, attendances, maps, radius)
+        venue_near = attendance_nearby(
+            events, attendances, maps, radius, quota_unknown=flag_missing_classification
+        )
 
     # Commutes do not need a drive verdict. Plan them first so they can rule
     # out check-in span reuse and their current route results are already known.
@@ -2105,9 +2150,21 @@ def _run_sweep() -> dict:
             else None,
             contexts=context_from_blocks(trips, attendance_blocks),
         )
+        # Classification may reuse a failure already cached by attendance.
+        # Mark only missing evidence that could affect trip membership.
+        for trip, drive in classification.items():
+            recorded = sweep_verdicts.get(trip.key)
+            if (
+                recorded is not None
+                and recorded.is_operator_answer
+                and recorded.verdict == VERDICT_FLY
+            ):
+                continue
+            if drive is None:
+                flag_missing_classification((home, trip.address))
         driving = driving_trips(
             trips,
-            route=route,
+            route=classification_route,
             home_address=home,
             verdicts=sweep_verdicts,
             classification=classification,
@@ -2117,10 +2174,25 @@ def _run_sweep() -> dict:
             # Where meeting_desired_blocks plans no drive at all (#391
             # Amendments 5-6): both ways resolve past ROAD_TRIP_MAX off a
             # driven trip. A route Maps cannot resolve is unknown, not far.
-            drives = (route(origin, meeting.location), route(meeting.location, origin))  # type: ignore[arg-type]
-            return all(
-                drive is not None and drive > ROAD_TRIP_MAX for drive in drives
-            ) and not _trip_presence(driving, [meeting], route=route, itinerary=itinerary)
+            location = meeting.location
+            if location is None:
+                return False
+            pairs = ((origin, location), (location, origin))
+            drives = tuple(route(*pair) for pair in pairs)
+            if any(drive is not None and drive <= ROAD_TRIP_MAX for drive in drives):
+                return False  # the missing direction cannot make the meeting far
+            if any(drive is None for drive in drives):
+                if all(
+                    drive is not None or pair in maps.quota_unknown_pairs
+                    for pair, drive in zip(pairs, drives, strict=True)
+                ) and not _trip_presence(driving, [meeting], route=route, itinerary=itinerary):
+                    for pair, drive in zip(pairs, drives, strict=True):
+                        if drive is None:
+                            flag_missing_classification(pair)
+                return False
+            return not _trip_presence(
+                driving, [meeting], route=classification_route, itinerary=itinerary
+            )
 
         meetings = scan(
             events,
@@ -2144,7 +2216,20 @@ def _run_sweep() -> dict:
         # stderr).
         operator = read_operator_tz()
         operator_zone = operator.tz if operator is not None else None
-        presence = _trip_presence(driving, meetings, route=route, itinerary=itinerary)
+        # Scan keeps declined, cancelled, all-day and virtual invites for
+        # audit. None establish physical trip presence. Keep timed events at
+        # the anchor, which can still set a trip's first/last flags.
+        participating = [
+            meeting
+            for event, meeting in zip(map(_parse_event, events), meetings, strict=True)
+            if not event.cancelled
+            and not event.declined
+            and not event.all_day
+            and not _is_virtual(meeting.location)
+        ]
+        presence = _trip_presence(
+            driving, participating, route=classification_route, itinerary=itinerary
+        )
         postarrival_meetings = postarrival_meetings_from(
             meetings, skip_state=skips, now=now, driving_to=frozenset(presence)
         )
@@ -2175,6 +2260,7 @@ def _run_sweep() -> dict:
     # Runs after the meeting side because it reads the local drives already
     # planned: the outbound leg must land before the first of them leaves the
     # hotel, not merely by TripIt's nominal check-in stamp.
+    pending_verdicts: list[TripPlan] = []
     (
         lodging_blocks,
         lodging_skipped,
@@ -2185,11 +2271,13 @@ def _run_sweep() -> dict:
         schedule=schedule,
         home=home,
         route=route,
+        classification_route=classification_route,
         now=now,
         meeting_blocks=meeting_blocks,
         verdicts=sweep_verdicts,
         admission=admission,
         classification=classification,
+        pending_verdicts=pending_verdicts,
     )
 
     # Validate freshness against the location read, not the start of the sweep.
@@ -2203,6 +2291,7 @@ def _run_sweep() -> dict:
         lodging_blocks=lodging_blocks,
         current_blocks=current_blocks,
         route=route,
+        classification_route=classification_route,
         tripit_flights=tripit_flights,
         active_index_unavailable=active_ids is None,
         boarding_present=boarding_present,
@@ -2220,21 +2309,37 @@ def _run_sweep() -> dict:
 
     skipped = list(result.skipped) + list(meeting_skipped) + list(lodging_skipped)
 
-    # Persist any newly-resolved static airport facts for the next warm sweep —
-    # best-effort, never a gate on applying a valid plan (see helper).
-    if static_facts_dirty():
-        _persist_static_facts_best_effort(static_facts)
+    if membership_unknown:
+        # Proximity and trip classification can change which legs exist at all.
+        # An unknown here can otherwise create a duplicate or orphan a valid
+        # block. Don't run finish_sweep: even an empty plan ages notice records.
+        reason = (
+            "Google Matrix quota held with unresolved classification; calendar plan not applied"
+        )
+        print(f"[drive-engine] skip: {reason}", file=sys.stderr)
+        skipped.append(reason)
+        payload = (
+            build_shadow_payload(ReconcilePlan(), skipped)
+            if _shadow_mode()
+            else build_sweep_payload(ApplyResult(), skipped)
+        )
+    else:
+        _persist_lodging_verdicts(pending_verdicts, now=now)
 
-    payload = finish_sweep(
-        result.plan,
-        skipped,
-        calendar=calendar,
-        drive_or_fly_questions=drive_or_fly_questions,
-        held=result.held,
-        current_blocks=current_blocks,
-        display_zone=operator_zone,
-        now=now,
-    )
+        # Best-effort, never a gate on applying a valid plan.
+        if static_facts_dirty():
+            _persist_static_facts_best_effort(static_facts)
+
+        payload = finish_sweep(
+            result.plan,
+            skipped,
+            calendar=calendar,
+            drive_or_fly_questions=drive_or_fly_questions,
+            held=result.held,
+            current_blocks=current_blocks,
+            display_zone=operator_zone,
+            now=now,
+        )
     if active_ids is None and any(block.kind in _AIRPORT_KINDS for block in current_blocks):
         print(f"[drive-engine] {_INDEX_UNAVAILABLE}", file=sys.stderr)
         payload["data"]["flight_index_warning"] = _INDEX_UNAVAILABLE

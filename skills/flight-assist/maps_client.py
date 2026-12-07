@@ -51,7 +51,9 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 _GOOGLE_ENDPOINT = "https://maps.googleapis.com/maps/api/distancematrix/json"
 # A `"lat,lon"` place, routed without geocoding.
@@ -312,14 +314,23 @@ class MapsClient:
             tomtom = TomTomClient.from_env(env_var=tomtom_env_var, timeout=timeout)
         return cls(api_key, timeout=timeout, tomtom=tomtom)
 
-    def travel_time(self, origin: str, destination: str) -> TravelTime:
+    def travel_time(
+        self,
+        origin: str,
+        destination: str,
+        *,
+        skip_provider: Literal["google"] | None = None,
+        on_google_quota: Callable[[], None] | None = None,
+    ) -> TravelTime:
         """Return travel time for one origin→destination pair.
 
         Tries Google first; on any Google `MapsError` or transport
         failure, falls back to TomTom when a backup is configured. Per
         `coding-policy: error-handling` "Graceful Fallback": when both
         providers fail, raises `MapsError("ALL_PROVIDERS_FAILED", ...)`
-        naming what each provider reported.
+        naming what each provider reported. A caller may skip Google for
+        this request, or observe an explicit Google quota refusal before
+        fallback without changing the result of the request.
 
         Raises:
             ValueError: if either argument is empty
@@ -329,9 +340,19 @@ class MapsClient:
         if not origin or not destination:
             raise ValueError("travel_time: origin and destination are required")
 
+        if skip_provider == "google":
+            if self._tomtom is None:
+                raise MapsError("NO_BACKUP", "TomTom backup is not configured")
+            return self._tomtom.travel_time(origin, destination)
+
         try:
             return self._google_travel_time(origin, destination)
         except (MapsError, urllib.error.URLError) as google_err:
+            if on_google_quota is not None and (
+                (isinstance(google_err, MapsError) and google_err.status == "OVER_QUERY_LIMIT")
+                or (isinstance(google_err, urllib.error.HTTPError) and google_err.code == 429)
+            ):
+                on_google_quota()
             if self._tomtom is None:
                 raise
             try:

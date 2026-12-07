@@ -14,8 +14,9 @@ from __future__ import annotations
 import json
 import sys
 from datetime import UTC, datetime, timedelta
+from email.message import Message
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -563,7 +564,6 @@ def test_definitive_failure_is_shared_by_both_sweep_callers(
 @pytest.mark.parametrize(
     ("status", "payload"),
     [
-        ("OVER_QUERY_LIMIT", {"status": "OVER_QUERY_LIMIT"}),
         ("UNKNOWN_ERROR", {"status": "UNKNOWN_ERROR"}),
         (
             "MAX_ROUTE_LENGTH_EXCEEDED",
@@ -587,10 +587,77 @@ def test_sweep_maps_does_not_cache_non_definitive_google_failures(monkeypatch, s
     assert client.distance_matrix_attempts == 2
 
 
+@pytest.mark.parametrize("quota", ["OVER_QUERY_LIMIT", "429"])
+@pytest.mark.parametrize("backup", ["missing", "success", "no-route", "timeout", "quota"])
+def test_sweep_google_quota_holds_dispatch_even_when_backup_succeeds(monkeypatch, quota, backup):
+    import maps_client
+
+    calls = []
+    cached = ("venue", "room")
+    refused = ("venue", "offsite")
+    later = refused[::-1]
+
+    def matrix(url, _timeout):
+        query = parse_qs(urlsplit(url).query)
+        pair = (query["origins"][0], query["destinations"][0])
+        calls.append(("google", pair))
+        if pair == refused and calls.count(("google", pair)) == 1:
+            if quota == "429":
+                raise HTTPError(url, 429, "quota", Message(), None)
+            return {"status": quota}
+        element = {"status": "OK", "duration": {"value": 300}, "distance": {"value": 950}}
+        return {"status": "OK", "rows": [{"elements": [element]}]}
+
+    class Backup(maps_client.TomTomClient):
+        def travel_time(self, origin, destination):
+            calls.append(("tomtom", (origin, destination)))
+            if backup == "timeout":
+                raise URLError(TimeoutError("TomTom timed out"))
+            if backup == "no-route":
+                raise MapsError("TOMTOM_ZERO_RESULTS", "No TomTom route")
+            if backup == "quota":
+                raise HTTPError("https://example.test", 429, "quota", Message(), None)
+            return TravelTime(360, None, 1, 950, origin, destination, "tomtom")
+
+    monkeypatch.setattr(maps_client, "_get_json", matrix)
+    client = maps_client.MapsClient("offline", tomtom=None if backup == "missing" else Backup("x"))
+    maps = reconcile_sweep._SweepMaps(client)
+    known = maps.travel_time(*cached)
+
+    for index, pair in enumerate((refused, refused, later)):
+        if backup == "success":
+            assert maps.travel_time(*pair).source == "tomtom"
+        else:
+            with pytest.raises(MapsError) as exc:
+                maps.travel_time(*pair)
+            assert exc.value.status == "SWEEP_QUOTA_HELD"
+            assert not exc.value.definitive_no_route
+            if index == 0 and backup != "missing":
+                cause = exc.value.__cause__
+                assert isinstance(cause, MapsError)
+                assert cause.status == "ALL_PROVIDERS_FAILED"
+
+    assert maps.quota_unknown_pairs == (set() if backup == "success" else {refused, later})
+    assert maps.travel_time(*cached) is known
+    assert calls == [("google", cached), ("google", refused)] + (
+        [("tomtom", refused), ("tomtom", refused), ("tomtom", later)] if backup != "missing" else []
+    )
+    assert client.distance_matrix_attempts == 2
+    if backup == "success":
+        assert make_route(maps)("venue", "SFO airport") is None
+        assert maps.quota_unknown_pairs == {("venue", "SFO airport")}
+        assert client.distance_matrix_attempts == 2
+    # Drive's hold must not change a raw caller's provider selection.
+    assert client.travel_time(*refused).source == "google"
+    assert reconcile_sweep._SweepMaps(client).travel_time(*refused).source == "google"
+    assert client.distance_matrix_attempts == 4
+
+
 @pytest.mark.parametrize(
-    ("google_transient", "backup_transient"), [(True, False), (False, True), (True, True)]
+    ("google_transient", "backup_status"),
+    [(True, "no-route"), (False, "timeout"), (True, "timeout"), (False, "quota")],
 )
-def test_sweep_maps_mixed_failures_can_recover(monkeypatch, google_transient, backup_transient):
+def test_sweep_maps_mixed_failures_can_recover(monkeypatch, google_transient, backup_status):
     import maps_client
 
     calls = []
@@ -608,18 +675,24 @@ def test_sweep_maps_mixed_failures_can_recover(monkeypatch, google_transient, ba
     class Backup(maps_client.TomTomClient):
         def travel_time(self, origin, destination):
             calls.append("tomtom")
-            if backup_transient:
+            if backup_status == "timeout":
                 raise URLError(TimeoutError("TomTom timed out"))
+            if backup_status == "quota":
+                raise HTTPError("https://example.test", 429, "quota", Message(), None)
             raise MapsError("TOMTOM_ZERO_RESULTS", "No TomTom route")
 
     monkeypatch.setattr(maps_client, "_get_json", matrix)
     client = maps_client.MapsClient("offline", tomtom=Backup("offline"))
     maps = reconcile_sweep._SweepMaps(client)
     pair = ("100 Venue Street", "300 Outside Street")
-    assert make_route(maps)(*pair) is None
+    with pytest.raises(MapsError) as exc:
+        maps.travel_time(*pair)
+    assert exc.value.status == "ALL_PROVIDERS_FAILED"
+    assert not exc.value.definitive_no_route
     assert make_route(maps)(*pair) == timedelta(seconds=300)
     assert calls == ["google", "tomtom", "google"]
     assert client.distance_matrix_attempts == 2
+    assert not maps.quota_unknown_pairs
 
 
 # --- airport resolution: static cache + near-term delay refresh (#211) -------

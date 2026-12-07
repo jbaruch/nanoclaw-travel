@@ -590,6 +590,7 @@ def build_reconcile_plan(
     airport_info: dict[str, AirportInfo],
     current_blocks: list[ParsedBlock],
     route: RouteFn,
+    classification_route: RouteFn | None = None,
     schedule: list[dict] | None = None,
     home_address: str | None = None,
     home_airports: frozenset[str] = frozenset(),
@@ -846,6 +847,7 @@ def build_reconcile_plan(
             lodging_lookup=lodging_lookup,
             fallback_lookup=fallback_lookup,
             route=route,
+            classification_route=classification_route,
             current_blocks=usable_current,
         )
         skipped.extend(post_diags)

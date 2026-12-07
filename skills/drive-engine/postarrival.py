@@ -353,6 +353,7 @@ def compose_postarrival(
     lodging_lookup: AddressLookup,
     fallback_lookup: AddressLookup,
     route: RouteFn,
+    classification_route: RouteFn | None = None,
     current_blocks: Sequence[ParsedBlock] = (),
     max_handoff_drive: timedelta = _MAX_HANDOFF_DRIVE,
 ) -> tuple[list[DesiredBlock], list[HeldLeg], list[str]]:
@@ -364,6 +365,7 @@ def compose_postarrival(
     calendar's existing blocks: a held leg is judged by the drive start of the
     block it keeps alive.
     """
+    route_for_reachability = classification_route or route
     desired_list = list(desired)
     diagnostics: list[str] = []
     unsafe: set[tuple[str, str]] = set()
@@ -386,7 +388,7 @@ def compose_postarrival(
         dropped: set[str] = set()
         for meeting in candidates:
             assert meeting.location is not None
-            drive = route(guard.airport_point, meeting.location)
+            drive = route_for_reachability(guard.airport_point, meeting.location)
             note = _unreachable_note(guard, meeting, drive, max_handoff_drive)
             if note is not None:
                 diagnostics.append(note)
@@ -449,7 +451,7 @@ def compose_postarrival(
             unsafe=unsafe,
             lodging_lookup=lodging_lookup,
             fallback_lookup=fallback_lookup,
-            route=route,
+            route=route_for_reachability,
         )
         diagnostics.extend(extra_diags)
         used_meetings.add(meeting.identity)
@@ -537,6 +539,7 @@ def _apply_handoff(
     lodging = lodging_lookup(guard.ready_at)
     return_dest = lodging if lodging is not None else fallback_lookup(guard.ready_at)
     need_return = not meeting.return_suppressed
+    # A required return determines whether the arrival can hand off to the meeting.
     ret_drive = route(venue, return_dest) if need_return and return_dest is not None else None
     if need_return and (ret_drive is None or return_dest is None):
         diagnostics.append(f"postarrival {meeting.identity}: venue-to-lodging route failed")

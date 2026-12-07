@@ -323,9 +323,11 @@ def test_sweep_applies_meeting_drives_without_rewriting_config(
     radii = []
     real_attendance_nearby = reconcile_sweep.attendance_nearby
 
-    def record_radius(events, attendances, maps, radius):
+    def record_radius(events, attendances, maps, radius, *, quota_unknown=None):
         radii.append(radius)
-        return real_attendance_nearby(events, attendances, maps, radius)
+        return real_attendance_nearby(
+            events, attendances, maps, radius, quota_unknown=quota_unknown
+        )
 
     monkeypatch.setattr(reconcile_sweep, "attendance_nearby", record_radius)
 
@@ -751,13 +753,15 @@ def test_sweep_a_driven_trip_overlap_past_road_trip_max_gets_no_drives(monkeypat
     assert held == [("rehearsal", "meeting_overlap")]
 
 
-def _arrival_day_sweep(monkeypatch, tmp_path, *, meeting_start, meeting_end):
+def _arrival_day_sweep(monkeypatch, tmp_path, *, meeting_start, meeting_end, quota_backup=None):
     """Run `_run_sweep` over a BNA→DEN trip whose hotel checks in after landing."""
     from datetime import timedelta
 
+    real_make_route = reconcile_sweep.make_route
     real_meeting_blocks = reconcile_sweep.meeting_desired_blocks
     real_build_plan = reconcile_sweep.build_plan
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
+    monkeypatch.delenv("DRIVE_ENGINE_SHADOW", raising=False)
     monkeypatch.setattr(state, "read_config_snapshot", lambda: {"home_address": "12 Example St"})
     monkeypatch.setattr(
         trip_origin,
@@ -818,6 +822,80 @@ def _arrival_day_sweep(monkeypatch, tmp_path, *, meeting_start, meeting_end):
         lambda plan, *_args, **_kwargs: plans.append(plan) or {"data": {}},
     )
     reconcile_sweep._run_sweep()
+    if quota_backup is not None:
+        # For a return failure, seed the complete existing handoff instead.
+        return_failure = quota_backup == "handoff-return"
+        owned = [
+            {"id": entry.desired.kind, **build_create_args(entry.desired, calendar_id="primary")}
+            for entry in plans[0].creates
+            if entry.desired.kind.startswith("airport_")
+            or (return_failure and entry.desired.kind == "meeting_return")
+        ]
+        assert any(event["id"] == "airport_arrival" for event in owned)
+        return_pair = ("Conference Center, Denver", "Late Hotel Address")
+        if return_failure:
+            assert {event["id"] for event in owned} >= {"airport_arrival", "meeting_return"}
+            assert (
+                next(event["location"] for event in owned if event["id"] == "airport_arrival")
+                == return_pair[0]
+            )
+        monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
+        monkeypatch.setattr(reconcile_sweep, "make_route", real_make_route)
+        google_calls, backup_calls = [], []
+
+        def google_response(url, _timeout):
+            query = parse_qs(urlsplit(url).query)
+            pair = (query["origins"][0], query["destinations"][0])
+            google_calls.append(pair)
+            if not return_failure or pair == return_pair:
+                return {"status": "OVER_QUERY_LIMIT"}
+            element = {
+                "status": "OK",
+                "duration": {"value": 1800},
+                "distance": {"value": 1000},
+            }
+            return {"status": "OK", "rows": [{"elements": [element]}]}
+
+        class Backup(maps_client.TomTomClient):
+            def travel_time(self, origin, destination):
+                backup_calls.append((origin, destination))
+                if (return_failure and (origin, destination) == return_pair) or (
+                    quota_backup == "no-route"
+                    and any(place.endswith(" airport") for place in (origin, destination))
+                ):
+                    raise maps_client.MapsError(
+                        "TOMTOM_ZERO_RESULTS", "Synthetic no route", definitive_no_route=True
+                    )
+                return maps_client.TravelTime(1800, None, 1, 1000, origin, destination, "tomtom")
+
+        client = maps_client.MapsClient("offline", tomtom=Backup("offline"))
+        monkeypatch.setattr(maps_client, "_get_json", google_response)
+        monkeypatch.setattr(
+            maps_client.MapsClient, "from_env", classmethod(lambda cls, **_: client)
+        )
+        held = []
+        monkeypatch.setattr(
+            reconcile_sweep,
+            "finish_sweep",
+            lambda plan, *_, **kw: plans.append(plan) or held.extend(kw["held"]) or {"data": {}},
+        )
+        payload = reconcile_sweep._run_sweep()
+        if return_failure:
+            assert payload["data"]["distance_matrix_attempts"] == len(google_calls)
+            assert google_calls[-1] == return_pair
+            assert backup_calls.count(return_pair) == 1
+            assert len(plans) == 1  # no second apply, including no rewrite or orphan deletion
+            assert payload["data"]["applied"] == {"created": 0, "updated": 0, "deleted": 0}
+            return [create.desired for create in plans[0].creates]
+        assert payload["data"]["distance_matrix_attempts"] == len(google_calls) == 1
+        assert any("DEN airport" in pair for pair in backup_calls)
+        assert len(plans) == 2
+        assert any(leg.kind == "airport_arrival" for leg in held)
+        assert not plans[-1].deletes
+        assert {(c.desired.identity, c.desired.kind) for c in plans[-1].creates} == {
+            ("mtg", "meeting_outbound"),
+            ("mtg", "meeting_return"),
+        }
     return [create.desired for create in plans[0].creates]
 
 
@@ -836,14 +914,27 @@ def test_sweep_arrival_day_meeting_before_check_in_drives_from_and_to_the_hotel(
     assert all("Denver, CO" not in (b.origin, b.destination) for b in legs.values())
 
 
-def test_sweep_ongoing_meeting_after_landing_replaces_the_airport_to_hotel_drive(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("quota_backup", ["text-airport", "no-route"])
+def test_sweep_keeps_tomtom_meeting_when_airport_route_is_held(monkeypatch, tmp_path, quota_backup):
+    _arrival_day_sweep(
+        monkeypatch,
+        tmp_path,
+        meeting_start=datetime(2026, 9, 13, 0, 30, tzinfo=UTC),
+        meeting_end=datetime(2026, 9, 13, 1, 30, tzinfo=UTC),
+        quota_backup=quota_backup,
+    )
+
+
+@pytest.mark.parametrize("quota_backup", [None, "handoff-return"])
+def test_sweep_ongoing_meeting_after_landing_preserves_the_handoff_without_return_evidence(
+    monkeypatch, tmp_path, quota_backup
 ):
     created = _arrival_day_sweep(
         monkeypatch,
         tmp_path,
         meeting_start=datetime(2026, 9, 12, 20, 30, tzinfo=UTC),
         meeting_end=datetime(2026, 9, 12, 23, 45, tzinfo=UTC),
+        quota_backup=quota_backup,
     )
     arrival = next(b for b in created if b.kind == "airport_arrival")
     assert arrival.destination == "Conference Center, Denver"
@@ -967,7 +1058,7 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
     class Maps:
         distance_matrix_attempts = 0
 
-        def travel_time(self, origin, destination):
+        def travel_time(self, origin, destination, **_):
             routes.append((origin, destination))
             return TravelTime(duration, None, 1, distance_meters, origin, destination, "google")
 
@@ -1289,7 +1380,7 @@ def test_attendance_v2_full_sweep_commute_outside_and_late_airport(monkeypatch, 
         class CampusMaps:
             distance_matrix_attempts = 0
 
-            def travel_time(self, origin, destination):
+            def travel_time(self, origin, destination, **_):
                 meters = {"Room 52A": 200, "300 Outside Street": 2200}[destination]
                 return maps_client.TravelTime(60, 60, 1.0, meters, origin, destination, "google")
 
@@ -1469,19 +1560,21 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
 
 
 @pytest.mark.parametrize(
-    ("exact_alias", "change"),
+    ("exact_alias", "change", "refuse"),
     [
-        (True, None),
-        (False, None),
-        (True, "address"),
-        (True, "check-in day"),
-        (True, "missing verdict and Maps error"),
-        (True, "anchor appointment"),
-        (True, "new first stop"),
-        (True, "same-hotel Maps error"),
+        (True, None, None),
+        (False, None, None),
+        (False, None, "room"),
+        (False, "no saved verdict", "hotel"),
+        (True, "address", None),
+        (True, "check-in day", None),
+        (True, "missing verdict and Maps error", None),
+        (True, "anchor appointment", None),
+        (True, "new first stop", None),
+        (True, "same-hotel Maps error", None),
     ],
 )
-def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_alias, change):
+def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_alias, change, refuse):
     import conference_attendance
     from conference_attendance import Attendance, AttendanceDay
     from drive_decision import VERDICT_FLY, load_verdicts
@@ -1601,6 +1694,9 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
     elif change == "check-in day":
         schedule[1]["start"] = "2026-09-13T10:00:00Z"
         expected = [(home, hotel)]
+    elif change == "no saved verdict":
+        monkeypatch.setattr(reconcile_sweep, "load_verdicts", lambda _: {})
+        expected = [(hotel, room), (home, hotel)]
     elif change == "missing verdict and Maps error":
         monkeypatch.setattr(reconcile_sweep, "load_verdicts", lambda _: {})
         fail_outbound = True
@@ -1673,6 +1769,235 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         assert plans[-1].is_noop
     if fail_outbound:
         assert any("home→lodging route failed" in line for line in skipped)
+
+    if refuse is not None:
+        # Missing proximity or trip classification can make an existing leg
+        # look like an orphan or make a local drive look necessary.
+        refused_pair = (hotel, room) if refuse == "room" else (home, hotel)
+        prefix = expected[: expected.index(refused_pair) + 1]
+
+        def quota_at_classification(url, timeout):
+            query = parse_qs(urlsplit(url).query)
+            pair = (query["origins"][0], query["destinations"][0])
+            if pair == refused_pair:
+                calls.append(pair)
+                return {"status": "OVER_QUERY_LIMIT"}
+            return google_response(url, timeout)
+
+        monkeypatch.setattr(maps_client, "_get_json", quota_at_classification)
+        writes = []
+        for name in ("prune", "record_drive_time", "mark_asked", "due_notices"):
+            monkeypatch.setattr(reconcile_sweep, name, lambda *args, **kwargs: writes.append(args))
+        calls.clear()
+        before = len(plans)
+        held = reconcile_sweep._run_sweep()
+        assert len(plans) == before  # never entered the apply/notice phase
+        assert held["data"]["applied"] == {"created": 0, "updated": 0, "deleted": 0}
+        assert held["data"]["message"] is None
+        assert calls == prefix
+        assert held["data"]["distance_matrix_attempts"] == len(prefix)
+        assert writes == []
+
+        monkeypatch.setenv("DRIVE_ENGINE_SHADOW", "1")
+        shadow = reconcile_sweep._run_sweep()["data"]
+        assert shadow["shadow"] is True
+        assert shadow["planned"] == {"creates": 0, "updates": 0, "deletes": 0}
+        assert shadow["distance_matrix_attempts"] == len(prefix)
+        assert len(plans) == before and writes == []
+
+
+@pytest.mark.parametrize(
+    "participation", ["declined", "cancelled", "virtual", "all-day", "date-only-end", "accepted"]
+)
+@pytest.mark.parametrize("quota", [False, True])
+def test_trip_presence_quota_only_blocks_an_in_person_participating_invite(
+    monkeypatch, tmp_path, participation, quota
+):
+    import conference_attendance
+    from drive_decision import load_verdicts
+
+    real_meetings = reconcile_sweep.meeting_desired_blocks
+    real_build = reconcile_sweep.build_plan
+    _stub_live_clients(monkeypatch, lambda: None, tmp_path)
+    monkeypatch.delenv("DRIVE_ENGINE_SHADOW", raising=False)
+    monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meetings)
+    monkeypatch.setattr(reconcile_sweep, "build_plan", real_build)
+    monkeypatch.setattr(reconcile_sweep, "load_verdicts", load_verdicts)
+    monkeypatch.setattr(reconcile_sweep._EVVehicles, "vehicle", lambda *_: None)
+    monkeypatch.setattr(conference_attendance, "load_attendances", lambda: ())
+    monkeypatch.setattr(trip_origin, "home_airports", lambda: frozenset())
+
+    home, hotel, venue = "12 Example St", "Hotel address", "Offsite venue"
+    check_in = datetime(2026, 9, 12, 14, tzinfo=UTC)
+    if participation == "virtual":
+        venue = "https://zoom.us/j/123456789"
+    schedule = [
+        {"type": "Trip", "summary": "Offsite", "start": "2026-09-12", "end": "2026-09-14"},
+        {
+            "type": "Lodging",
+            "summary": "Check-in: Hotel",
+            "location": hotel,
+            "start": check_in.isoformat(),
+        },
+        {
+            "type": "Lodging",
+            "summary": "Check-out: Hotel",
+            "location": hotel,
+            "start": "2026-09-14T15:00:00Z",
+        },
+    ]
+    invite = {
+        "id": "offsite",
+        "summary": "Offsite meeting",
+        "location": venue,
+        "status": "cancelled" if participation == "cancelled" else "confirmed",
+        "attendees": [
+            {"responseStatus": "declined"},  # Someone else's RSVP doesn't decide participation.
+            {
+                "self": True,
+                "responseStatus": "declined" if participation == "declined" else "accepted",
+            },
+        ],
+        "start": {"dateTime": "2026-09-13T14:00:00Z"},
+        "end": {"dateTime": "2026-09-13T15:00:00Z"},
+    }
+    if participation == "all-day":
+        invite.update(start={"date": "2026-09-13"}, end={"date": "2026-09-14"})
+    elif participation == "date-only-end":
+        # Scan treats either date-only bound as all-day. A timed start alone
+        # used to be enough for the trip-presence probe to dispatch.
+        invite["end"] = {"date": "2026-09-14"}
+    monkeypatch.setattr(trip_origin, "load_travel_schedule", lambda: schedule)
+    monkeypatch.setattr(_EmptyFetcher, "fetch_window", lambda self, **_: [invite])
+
+    google_calls, backup_calls = [], []
+    plans: list[ReconcilePlan] = []
+    owned: list[dict] = []
+    monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
+    presence_pair = (hotel, venue)
+    traffic_seconds = 1800
+
+    class Backup(maps_client.TomTomClient):
+        def travel_time(self, origin: str, destination: str) -> maps_client.TravelTime:
+            pair = (origin, destination)
+            backup_calls.append(pair)
+            if pair == presence_pair:
+                raise maps_client.MapsError(
+                    "TOMTOM_ZERO_RESULTS", "Synthetic no route", definitive_no_route=True
+                )
+            return maps_client.TravelTime(1800, None, 1, 1000, origin, destination, "tomtom")
+
+    monkeypatch.setattr(
+        maps_client.MapsClient,
+        "from_env",
+        classmethod(lambda cls, **_: maps_client.MapsClient("offline", tomtom=Backup("offline"))),
+    )
+
+    def google_response(url, _timeout):
+        endpoint = urlsplit(url)
+        assert endpoint.hostname == "maps.googleapis.com"
+        assert endpoint.path == "/maps/api/distancematrix/json"
+        query = parse_qs(endpoint.query)
+        assert query["departure_time"] == ["now"]
+        pair = (query["origins"][0], query["destinations"][0])
+        google_calls.append(pair)
+        if quota and pair == presence_pair:
+            return {"status": "OVER_QUERY_LIMIT"}
+        element = {
+            "status": "OK",
+            "duration": {"value": 1800},
+            "duration_in_traffic": {"value": traffic_seconds if pair == (home, hotel) else 1800},
+            "distance": {"value": 1000},
+        }
+        return {"status": "OK", "rows": [{"elements": [element]}]}
+
+    monkeypatch.setattr(maps_client, "_get_json", google_response)
+
+    def finish(plan, *_args, **kwargs):
+        assert not kwargs["held"]
+        plans.append(plan)
+        return {"data": {}}
+
+    monkeypatch.setattr(reconcile_sweep, "finish_sweep", finish)
+
+    def run(at):
+        class Clock(_FrozenDatetime):
+            @classmethod
+            def now(cls, tz=None):
+                return at if tz is None else at.astimezone(tz)
+
+        monkeypatch.setattr(reconcile_sweep, "datetime", Clock)
+        google_calls.clear()
+        backup_calls.clear()
+        plans.clear()
+        payload = reconcile_sweep._run_sweep()["data"]
+        assert payload["distance_matrix_attempts"] == len(google_calls)
+        return payload
+
+    now = _FrozenDatetime.now(UTC)
+    payload = run(now)
+    verdicts = load_verdicts(_FrozenDatetime.now(UTC))
+    if participation != "accepted":
+        assert len(plans) == len(verdicts) == 1
+        assert google_calls == [(home, hotel), (hotel, home)]
+        assert backup_calls == []
+        assert {
+            entry.desired.kind: (entry.desired.origin, entry.desired.destination)
+            for entry in plans[0].creates
+        } == {
+            "lodging_outbound": (home, hotel),
+            "lodging_return": (hotel, home),
+        }
+    elif quota:
+        assert google_calls == [(home, hotel), presence_pair]
+        assert presence_pair in backup_calls
+        assert (hotel, home) in backup_calls  # the lodging legs are still routable
+        assert plans == [] and verdicts == {}
+        assert payload["applied"] == {"created": 0, "updated": 0, "deleted": 0}
+        assert payload["message"] is None
+        return
+    else:
+        assert google_calls == [
+            (home, hotel),
+            presence_pair,
+            (venue, hotel),
+            (home, venue),
+            (hotel, home),
+        ]
+        assert backup_calls == []
+        assert len(plans) == len(verdicts) == 1
+        outbound = next(c.desired for c in plans[0].creates if c.desired.kind == "lodging_outbound")
+        assert (outbound.origin, outbound.destination) == (home, venue)
+
+    owned.extend(
+        {"id": entry.desired.kind, **build_create_args(entry.desired, calendar_id="primary")}
+        for entry in plans[0].creates
+    )
+
+    run(now + timedelta(minutes=30))
+    assert google_calls == ([(home, hotel), presence_pair] if participation == "accepted" else [])
+    assert backup_calls == []
+    [warm] = plans
+    assert warm.is_noop
+
+    if participation != "accepted":
+        traffic_seconds = 2700
+        at_boundary = check_in - timedelta(seconds=1800, hours=2)
+        run(at_boundary - timedelta(seconds=1))
+        assert google_calls == []
+        [far] = plans
+        assert far.is_noop
+
+        run(at_boundary)
+        assert google_calls == [(home, hotel)]
+        assert backup_calls == []
+        [near] = plans
+        assert not (near.creates or near.deletes)
+        [updated] = near.updates
+        assert updated.event_id == "lodging_outbound"
+        assert updated.prior_baseline_seconds == 1800
+        assert updated.desired.baseline_seconds == 2700
+        assert updated.desired.start == check_in - timedelta(seconds=2700)
 
 
 # --- talk-prep Prep window seam (#381) ---------------------------------------

@@ -893,6 +893,29 @@ def test_driving_trips_does_not_claim_a_trip_whose_route_failed():
     )
 
 
+@pytest.mark.parametrize("classified_drive", [timedelta(hours=1), None])
+def test_driving_trips_does_not_claim_operator_fly_after_classification(classified_drive):
+    trips = find_drive_trips(_schedule(), now=NOW, window=timedelta(days=30))
+    (trip,) = trips
+    verdicts = {
+        trip.key: TripVerdict(VERDICT_FLY, DECIDED_BY_OPERATOR, 1, None, trip.expires),
+    }
+
+    def no_second_lookup(_origin, _destination):
+        pytest.fail("the sweep already has a classification result for this trip")
+
+    assert (
+        driving_trips(
+            trips,
+            route=no_second_lookup,
+            home_address=HOME,
+            verdicts=verdicts,
+            classification={trip: classified_drive},
+        )
+        == []
+    )
+
+
 @dataclass(frozen=True)
 class FakeMeeting:
     """Duck-typed to the `scan.MeetingClass` surface `meetings_on_trip` reads."""
