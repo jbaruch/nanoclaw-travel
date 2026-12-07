@@ -39,7 +39,7 @@ Public API:
         list_flight_state_ids,
         # Non-owner reader entry points (snapshot semantics — never
         # invoke _migrate, so calling plugins do not rewrite owner state):
-        read_active_flights_snapshot,
+        read_config_snapshot, read_active_flights_snapshot, read_active_flights_index_snapshot,
         read_flight_state_snapshot,
         state_dir,
     )
@@ -152,9 +152,13 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 
 
 def _read_json_with_version(
-    path: Path, *, migrate: bool = True, schema_version: int = STATE_SCHEMA_VERSION
+    path: Path,
+    *,
+    migrate: bool = True,
+    schema_version: int = STATE_SCHEMA_VERSION,
+    missing: dict | None = None,
 ) -> dict | None:
-    """Read a JSON file, validate schema_version. Return None if missing.
+    """Read a JSON file, validate schema_version. Return `missing` if absent.
 
     Raises StateError on any of: JSON corruption, non-object payload,
     missing schema_version, or schema_version of a non-int type
@@ -176,12 +180,12 @@ def _read_json_with_version(
       is broken (higher: escalating would wedge every consumer for
       the whole cross-pipeline rollout window).
     """
-    if not path.exists():
-        return None
     try:
         # Explicit UTF-8, never the process locale: the writer emits ASCII JSON,
         # and a locale codec could accept bytes UTF-8 rejects (#312).
         payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return missing
     except (json.JSONDecodeError, UnicodeDecodeError) as decode_err:
         # A non-UTF-8 file is the same corruption as broken JSON: the file is
         # present and unusable, which is what StateError means (#312).
@@ -330,6 +334,13 @@ def read_config() -> dict | None:
     version so a new optional planner setting does not invalidate flight records.
     """
     return _read_json_with_version(state_dir() / CONFIG_FILE, schema_version=CONFIG_SCHEMA_VERSION)
+
+
+def read_config_snapshot() -> dict | None:
+    """Return {} for unconfigured, None for unsupported, or the accepted config."""
+    return _read_json_with_version(
+        state_dir() / CONFIG_FILE, migrate=False, schema_version=CONFIG_SCHEMA_VERSION, missing={}
+    )
 
 
 def read_current_location() -> dict | None:
@@ -621,27 +632,7 @@ def read_active_flights() -> list[int]:
     contract documented in `state-schema.md` is enforced strictly.
     """
     payload = _read_json_with_version(state_dir() / ACTIVE_FLIGHTS_FILE)
-    if payload is None:
-        return []
-    if "flight_ids" not in payload:
-        raise StateError(
-            "active-flights.json is missing required field 'flight_ids' — "
-            "remove the file and let the owner skill rewrite it"
-        )
-    flight_ids = payload["flight_ids"]
-    if not isinstance(flight_ids, list):
-        raise StateError(
-            f"active-flights.json has flight_ids of type {type(flight_ids).__name__}, expected list"
-        )
-    for index, fid in enumerate(flight_ids):
-        # `bool` is a subclass of `int`; exclude it so `True`/`False` don't
-        # accidentally pass as flight IDs.
-        if not isinstance(fid, int) or isinstance(fid, bool):
-            raise StateError(
-                f"active-flights.json flight_ids[{index}] is "
-                f"{type(fid).__name__} {fid!r}, expected int — fix the file"
-            )
-    return list(flight_ids)
+    return [] if payload is None else _active_flight_ids(payload)
 
 
 def read_active_flights_snapshot() -> list[int]:
@@ -662,9 +653,16 @@ def read_active_flights_snapshot() -> list[int]:
     non-object payload, missing schema_version, or schema_version of a
     non-int type.
     """
+    return read_active_flights_index_snapshot() or []
+
+
+def read_active_flights_index_snapshot() -> list[int] | None:
+    """Return None for an absent or unsupported index, [] for an accepted empty index."""
     payload = _read_json_with_version(state_dir() / ACTIVE_FLIGHTS_FILE, migrate=False)
-    if payload is None:
-        return []
+    return None if payload is None else _active_flight_ids(payload)
+
+
+def _active_flight_ids(payload: dict) -> list[int]:
     if "flight_ids" not in payload:
         raise StateError(
             "active-flights.json is missing required field 'flight_ids' — "

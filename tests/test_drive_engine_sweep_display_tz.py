@@ -83,10 +83,12 @@ def _stub_live_clients(monkeypatch, reader, state_dir: Path, *, stub_flight_stat
     # Function-local imports inside `_run_sweep` read these module attributes
     # at call time.
     monkeypatch.setattr(operator_tz, "read_operator_tz", reader)
-    monkeypatch.setattr(state, "read_config", lambda: {"home_address": "12 Example St"})
     if stub_flight_state:
-        monkeypatch.setattr(state, "read_active_flights", lambda: [])
-        monkeypatch.setattr(state, "read_flight_state", lambda _flight_id: None)
+        monkeypatch.setattr(
+            state, "read_config_snapshot", lambda: {"home_address": "12 Example St"}
+        )
+        monkeypatch.setattr(state, "read_active_flights_index_snapshot", lambda: [])
+        monkeypatch.setattr(state, "read_flight_state_snapshot", lambda _flight_id: None)
     monkeypatch.setattr(trip_origin, "load_travel_schedule", lambda: [])
     monkeypatch.setattr(skip_state, "load_active_skips", lambda _now: {})
 
@@ -143,31 +145,102 @@ def _stub_live_clients(monkeypatch, reader, state_dir: Path, *, stub_flight_stat
     return captured
 
 
+def _stub_index_sweep(monkeypatch, tmp_path, events):
+    """Run real planning and apply with local Flight Assist state and a fake calendar."""
+    import calendar_apply
+
+    real_build, real_finish = reconcile_sweep.build_plan, reconcile_sweep.finish_sweep
+    _stub_live_clients(monkeypatch, lambda: None, tmp_path, stub_flight_state=False)
+    flight_dir = tmp_path / "flight-assist"
+    flight_dir.mkdir()
+    monkeypatch.setenv("FLIGHT_ASSIST_STATE_DIR", str(flight_dir))
+    monkeypatch.delenv("DRIVE_ENGINE_SHADOW", raising=False)
+    (flight_dir / "config.json").write_text(
+        json.dumps({"schema_version": 9, "home_address": "Fixture Home"}), encoding="utf-8"
+    )
+    monkeypatch.setattr(trip_origin, "home_airports", lambda: frozenset({"JFK"}))
+    monkeypatch.setattr(calendar_apply, "datetime", _FrozenDatetime)
+    writes = []
+
+    class Calendar:
+        def find_events(self, _arguments):
+            return {"items": events}
+
+        def create_event(self, arguments):
+            writes.append(("create", arguments))
+
+        def delete_event(self, arguments):
+            writes.append(("delete", arguments["event_id"]))
+
+    monkeypatch.setattr(google_calendar_client, "GoogleCalendarClient", Calendar)
+    monkeypatch.setattr(reconcile_sweep, "build_plan", real_build)
+    monkeypatch.setattr(reconcile_sweep, "finish_sweep", real_finish)
+    return writes
+
+
+def test_sweep_first_run_without_active_index_creates_tripit_airport_drive(
+    monkeypatch, tmp_path, capsys
+):
+    import home_address
+    from block_codec import parse_block
+
+    writes = _stub_index_sweep(monkeypatch, tmp_path, [])
+    (tmp_path / "flight-assist" / "config.json").unlink()
+    monkeypatch.setattr(home_address, "read_current_home", lambda: "Fixture Home")
+    monkeypatch.setattr(
+        trip_origin,
+        "load_travel_schedule",
+        lambda: [
+            {
+                "type": "Flight",
+                "uid": "tripit-xx109",
+                "summary": "XX109 JFK to BNA",
+                "start": "2026-09-11T17:00:00Z",
+                "end": "2026-09-11T19:30:00Z",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        reconcile_sweep, "make_route", lambda *_args, **_kwargs: lambda *_: timedelta(minutes=30)
+    )
+
+    assert reconcile_sweep.main() == 0
+    assert "error" not in json.loads(capsys.readouterr().out)["data"]
+    [(action, arguments)] = writes
+    assert action == "create"
+    block = parse_block({**arguments, "id": "created-airport-drive"})
+    assert block is not None
+    assert block.kind == "airport_departure"
+    assert block.identity == "JFK-BNA-20260911T1700Z"
+    assert not (tmp_path / "flight-assist" / "active-flights.json").exists()
+
+
 @pytest.mark.parametrize(
-    ("flight_ids", "record", "error"),
+    ("index", "record", "error", "delete"),
     [
-        pytest.param([109], None, "Active flight 109 is missing flight-109.json", id="missing"),
-        pytest.param([109], "{", "not valid JSON", id="corrupt"),
-        pytest.param([109], '{"schema_version": 10}', "has schema_version 10", id="future"),
-        pytest.param([], None, None, id="explicit-empty-index"),
+        pytest.param(None, None, None, False, id="absent-index"),
+        pytest.param({"schema_version": 8, "flight_ids": []}, None, None, False, id="legacy-index"),
+        pytest.param(
+            {"schema_version": 10, "flight_ids": []}, None, None, False, id="future-index"
+        ),
+        pytest.param("{", None, "not valid JSON", False, id="corrupt-index"),
+        pytest.param(
+            {"schema_version": 9, "flight_ids": [False]},
+            None,
+            "expected int",
+            False,
+            id="invalid-id",
+        ),
+        pytest.param([], None, None, True, id="explicit-empty-index"),
+        pytest.param([109], None, "flight-109.json is missing", False, id="missing-flight"),
+        pytest.param([109], "{", "not valid JSON", False, id="corrupt-flight"),
+        pytest.param([109], '{"schema_version": 8}', "unsupported", False, id="legacy-flight"),
+        pytest.param([109], '{"schema_version": 10}', "unsupported", False, id="future-flight"),
     ],
 )
 def test_sweep_reconciles_airport_block_only_with_complete_indexed_state(
-    monkeypatch, tmp_path, capsys, flight_ids, record, error
+    monkeypatch, tmp_path, capsys, index, record, error, delete
 ):
-    real_build, real_finish = reconcile_sweep.build_plan, reconcile_sweep.finish_sweep
-    flight_state_dir = tmp_path / "flight-assist"
-    flight_state_dir.mkdir()
-    monkeypatch.setenv("FLIGHT_ASSIST_STATE_DIR", str(flight_state_dir))
-    monkeypatch.delenv("DRIVE_ENGINE_SHADOW", raising=False)
-    _stub_live_clients(monkeypatch, lambda: None, tmp_path, stub_flight_state=False)
-    (flight_state_dir / "active-flights.json").write_text(
-        json.dumps({"schema_version": 9, "flight_ids": flight_ids}), encoding="utf-8"
-    )
-    if record is not None:
-        (flight_state_dir / "flight-109.json").write_text(record, encoding="utf-8")
-    before = {path.name: path.read_bytes() for path in flight_state_dir.iterdir()}
-
     now = _FrozenDatetime.now(UTC)
     block = DesiredBlock(
         "XX109-JFK-BNA-20260911T1700Z",
@@ -181,32 +254,49 @@ def test_sweep_reconciles_airport_block_only_with_complete_indexed_state(
         now + timedelta(hours=2),
     )
     event = {**build_create_args(block, calendar_id="primary"), "id": "existing-airport-drive"}
-    deleted = []
-
-    class Calendar:
-        def find_events(self, _arguments):
-            return {"items": [event]}
-
-        def delete_event(self, arguments):
-            deleted.append(arguments["event_id"])
-
-    monkeypatch.setattr(google_calendar_client, "GoogleCalendarClient", Calendar)
-    monkeypatch.setattr(reconcile_sweep, "build_plan", real_build)
-    monkeypatch.setattr(reconcile_sweep, "finish_sweep", real_finish)
+    writes = _stub_index_sweep(monkeypatch, tmp_path, [event])
+    flight_dir = tmp_path / "flight-assist"
+    if isinstance(index, list):
+        index = {"schema_version": 9, "flight_ids": index}
+    if index is not None:
+        (flight_dir / "active-flights.json").write_text(
+            index if isinstance(index, str) else json.dumps(index), encoding="utf-8"
+        )
+    if record is not None:
+        (flight_dir / "flight-109.json").write_text(record, encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in flight_dir.iterdir()}
 
     assert reconcile_sweep.main() == 0
     output = capsys.readouterr()
     payload = json.loads(output.out)
+    assert writes == ([("delete", "existing-airport-drive")] if delete else [])
     if error is None:
-        assert deleted == ["existing-airport-drive"]
         assert "error" not in payload["data"]
+        if not delete:
+            assert "Flight Assist sync" in payload["data"]["flight_index_warning"]
     else:
-        assert deleted == []
         assert payload["wake_agent"] is False
         assert error in payload["data"]["error"]
-        assert "flight-109.json" in payload["data"]["error"]
-        assert "failed, no wake" in output.err
-    assert {path.name: path.read_bytes() for path in flight_state_dir.iterdir()} == before
+        assert "Flight Assist sync" in payload["data"]["error"]
+        assert "Flight Assist repair" in payload["data"]["error"]
+        assert payload["data"]["error"] in output.err
+    assert {path.name: path.read_bytes() for path in flight_dir.iterdir()} == before
+
+
+@pytest.mark.parametrize("version", [8, 10])
+def test_sweep_holds_before_apply_for_unsupported_config(monkeypatch, tmp_path, capsys, version):
+    writes = _stub_index_sweep(monkeypatch, tmp_path, [])
+    path = tmp_path / "flight-assist" / "config.json"
+    before = json.dumps({"schema_version": version, "home_address": "Fixture Home"}).encode()
+    path.write_bytes(before)
+
+    assert reconcile_sweep.main() == 0
+    output = capsys.readouterr()
+    error = json.loads(output.out)["data"]["error"]
+    assert "config.json" in error and "Flight Assist repair" in error
+    assert error in output.err
+    assert writes == []
+    assert path.read_bytes() == before
 
 
 def test_sweep_passes_the_operator_zone_to_the_meeting_planner(monkeypatch, tmp_path):
@@ -246,7 +336,7 @@ def test_home_metro_placeholder_routes_meeting_from_current_home(monkeypatch, tm
     )
     monkeypatch.setattr(addresses, "profile_path", lambda: profile)
     monkeypatch.setattr(home_address, "read_current_home", lambda: "12 Example St")
-    monkeypatch.setattr(state, "read_config", lambda: {})
+    monkeypatch.setattr(state, "read_config_snapshot", lambda: {})
     monkeypatch.setattr(
         trip_origin,
         "load_travel_schedule",
@@ -426,7 +516,7 @@ def _overlap_sweep(monkeypatch, tmp_path, events, minutes, driving=()):
     real_build_plan = reconcile_sweep.build_plan
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
     monkeypatch.setattr(home_address, "read_current_home", lambda: "12 Example St")
-    monkeypatch.setattr(state, "read_config", lambda: {})
+    monkeypatch.setattr(state, "read_config_snapshot", lambda: {})
     monkeypatch.setattr(trip_origin, "load_travel_schedule", lambda: [])
     monkeypatch.setattr(reconcile_sweep, "driving_trips", lambda *_args, **_kwargs: list(driving))
 
@@ -571,7 +661,7 @@ def _arrival_day_sweep(monkeypatch, tmp_path, *, meeting_start, meeting_end):
     real_meeting_blocks = reconcile_sweep.meeting_desired_blocks
     real_build_plan = reconcile_sweep.build_plan
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
-    monkeypatch.setattr(state, "read_config", lambda: {"home_address": "12 Example St"})
+    monkeypatch.setattr(state, "read_config_snapshot", lambda: {"home_address": "12 Example St"})
     monkeypatch.setattr(
         trip_origin,
         "load_travel_schedule",
@@ -753,7 +843,7 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
     }
     monkeypatch.setattr(
         state,
-        "read_config",
+        "read_config_snapshot",
         lambda: {
             "home_address": "12 Example St",
             "ev_planning": settings,
@@ -889,7 +979,7 @@ def test_invalid_ev_preferences_hold_drive_sweep_before_clients(monkeypatch, tmp
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
     monkeypatch.setattr(
         state,
-        "read_config",
+        "read_config_snapshot",
         lambda: {
             "home_address": "Home",
             "ev_planning": {"schema_version": 99},
@@ -916,7 +1006,7 @@ def test_no_home_sweep_protects_busy_events_from_airport_charging_extension(
     from reconcile import DesiredBlock
 
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
-    monkeypatch.setattr(state, "read_config", lambda: {})
+    monkeypatch.setattr(state, "read_config_snapshot", lambda: {})
     monkeypatch.setattr(home_address, "read_current_home", lambda: None)
     now = _FrozenDatetime.now(UTC)
 
