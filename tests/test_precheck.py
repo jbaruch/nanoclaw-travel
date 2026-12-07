@@ -15,6 +15,7 @@ import sys
 import urllib.error
 from datetime import UTC, datetime, timedelta
 from email.message import Message
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -3505,6 +3506,29 @@ def test_quota_cooldown_allows_one_recovery_probe_per_due_poll(
     # A 150-minute drive requires leaving at 14:15 for the 17:00 departure.
     _seed_leave_by_flight(last_polled_at="2026-05-18T14:01:00Z")
     first = datetime(2026, 5, 18, 14, 11, tzinfo=UTC)
+    raw = _bna_flight(computed_status="check_in_open")
+    state = must(read_flight_state(12345))
+    airport = raw["depAirport"]
+    # Reproduce the legacy route key without a warm-up poll.
+    signature = sha256(
+        json.dumps(
+            [
+                "1 Example Street, Nashville, TN",
+                airport["name"],
+                airport["id"],
+                airport["code"],
+                state["scheduled_dep_time"],
+                raw["scheduledDepTime"],
+                raw["depTime"],
+            ]
+        ).encode()
+    ).hexdigest()
+    state["traffic_recheck"] = {
+        "signature": signature,
+        "kind": "quota_hold",
+        "not_before": (first + timedelta(minutes=20)).isoformat(),
+    }
+    write_flight_state(state)
     estimate = _FixedTravelMaps(150 * 60).travel_time(origin="", destination="")
     backup = MagicMock() if failure == "fallback" else None
     maps = precheck.MapsClient("fixture", tomtom=backup)
@@ -3524,7 +3548,7 @@ def test_quota_cooldown_allows_one_recovery_probe_per_due_poll(
     monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
     with patch("precheck.ByAirClient.from_env") as client:
         byair = client.return_value
-        byair.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+        byair.get_flight.return_value = raw
 
         def poll(minutes):
             return precheck._run_cycle(now_utc=first + timedelta(minutes=minutes))
@@ -3533,10 +3557,11 @@ def test_quota_cooldown_allows_one_recovery_probe_per_due_poll(
             return [entry[0] for entry in calls.mock_calls]
 
         assert poll(0) == []
-        hold = must(read_flight_state(12345))["traffic_recheck"]
         initial_order = ["google", "tomtom"] if backup is not None else ["google"]
-        assert hold["provider_quota"] == dict.fromkeys(initial_order, "2026-05-18T14:41:00+00:00")
         assert provider_order() == initial_order
+        hold = must(read_flight_state(12345))["traffic_recheck"]
+        assert hold["signature"] == signature
+        assert hold["provider_quota"] == dict.fromkeys(initial_order, "2026-05-18T14:41:00+00:00")
         assert poll(1) == []
         assert must(read_flight_state(12345))["traffic_recheck"] == hold
         assert provider_order() == initial_order
