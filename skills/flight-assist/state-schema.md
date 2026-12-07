@@ -368,6 +368,7 @@ this file, and it does not change the flight, index, config, or
   "schema_version": 1,
   "flights": {
     "12345": {
+      "schema_version": 1,
       "signature": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "deadlines": {"google": "2026-05-18T16:00:00+00:00"}
     }
@@ -376,8 +377,9 @@ this file, and it does not change the flight, index, config, or
 ```
 
 The file is limited to 768 KiB and 2,048 flight rows. Keys inside `flights` are
-canonical positive decimal flight IDs of at most 20 digits. Each row requires
-the lowercase SHA-256 quota scope signature and one or both provider
+canonical positive decimal flight IDs of at most 20 digits. The file and each
+flight row require `schema_version` with the plain integer `1`. Each row also
+requires the lowercase SHA-256 quota scope signature and one or both provider
 deadlines (`google`, `tomtom`) as UTC RFC 3339 timestamps. It may include
 `hint`, an object with exactly `kind` (`quota_refusal` or `failed_probe`) and
 `provider` (a provider with a deadline in that row). Unknown fields and

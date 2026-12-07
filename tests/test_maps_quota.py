@@ -29,6 +29,7 @@ def quota_path(tmp_path, monkeypatch):
 
 def _row() -> QuotaRow:
     return {
+        "schema_version": 1,
         "signature": SIGNATURE,
         "deadlines": {"google": (NOW + timedelta(minutes=5)).isoformat()},
     }
@@ -83,6 +84,11 @@ def test_quota_file_owned_by_another_uid_is_rejected(quota_path, monkeypatch):
 @pytest.mark.parametrize(
     "row_extras",
     [
+        pytest.param(None, id="missing-row-version"),
+        pytest.param({"schema_version": 2}, id="unsupported-row-version"),
+        pytest.param({"schema_version": True}, id="boolean-row-version"),
+        pytest.param({"schema_version": 1.0}, id="float-row-version"),
+        pytest.param({"schema_version": "1"}, id="string-row-version"),
         {"signature": "some address"},
         {"deadlines": {"other-provider": "2026-05-18T15:59:00Z"}},
         {"deadlines": {"google": "2026-05-18T15:59:00"}},
@@ -92,7 +98,11 @@ def test_quota_file_owned_by_another_uid_is_rejected(quota_path, monkeypatch):
     ],
 )
 def test_read_and_write_validate_the_whole_row(quota_path, row_extras):
-    invalid = {**_row(), **row_extras}
+    invalid = dict(_row())
+    if row_extras is None:
+        del invalid["schema_version"]
+    else:
+        invalid.update(row_extras)
     with notification_store(now_utc=NOW):
         with pytest.raises(QuotaError, match="Cannot save"):
             MapsQuotaStore.load().update(1, cast(QuotaRow, invalid))
@@ -124,6 +134,7 @@ def test_prune_drops_expired_provider_hint_expired_row_and_inactive_id(quota_pat
         quota = MapsQuotaStore.load()
         quota.prune(now_utc=later, active_ids={1, 2})
         assert quota.get(1) == {
+            "schema_version": 1,
             "signature": SIGNATURE,
             "deadlines": {"tomtom": mixed["deadlines"]["tomtom"]},
         }
@@ -146,6 +157,26 @@ def test_failed_atomic_replace_keeps_previous_bytes_and_cleans_temp(quota_path, 
         with pytest.raises(QuotaError, match="Check quota file and directory access"):
             quota.update(1, None)
         assert not quota.available
+        assert quota.get(1) == _row()
+    assert quota_path.read_bytes() == original
+    assert list(quota_path.parent.glob(".maps-quota-*")) == []
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt(), SystemExit(23)])
+def test_interrupted_replace_propagates_and_cleans_temp(quota_path, monkeypatch, interruption):
+    def interrupt_replace(source, destination):
+        assert Path(source).is_file()
+        assert destination == quota_path
+        raise interruption
+
+    with notification_store(now_utc=NOW):
+        quota = MapsQuotaStore.load()
+        quota.update(1, _row())
+        original = quota_path.read_bytes()
+        monkeypatch.setattr(maps_quota.os, "replace", interrupt_replace)
+        with pytest.raises(type(interruption)) as raised:
+            quota.update(1, None)
+        assert raised.value is interruption
         assert quota.get(1) == _row()
     assert quota_path.read_bytes() == original
     assert list(quota_path.parent.glob(".maps-quota-*")) == []

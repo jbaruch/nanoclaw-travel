@@ -15,7 +15,7 @@ from maps_client import MapsProvider
 from state import state_dir
 
 _FILENAME = "maps-quota.json"
-_SCHEMA_VERSION = 1
+QUOTA_SCHEMA_VERSION: Literal[1] = 1
 _MAX_ROWS = 2048
 _MAX_BYTES = 768 * 1024
 _PROVIDERS = ("google", "tomtom")
@@ -32,6 +32,7 @@ class QuotaHint(TypedDict):
 
 
 class QuotaRow(TypedDict):
+    schema_version: Literal[1]
     signature: str
     deadlines: dict[MapsProvider, str]
     hint: NotRequired[QuotaHint]
@@ -49,7 +50,7 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
 def _validated_rows(data: object) -> dict[str, QuotaRow]:
     if not isinstance(data, dict) or set(data) != {"schema_version", "flights"}:
         raise ValueError("Invalid quota store shape.")
-    if type(data["schema_version"]) is not int or data["schema_version"] != _SCHEMA_VERSION:
+    if type(data["schema_version"]) is not int or data["schema_version"] != QUOTA_SCHEMA_VERSION:
         raise ValueError("Unsupported quota store version (expected 1).")
     rows = data["flights"]
     if not isinstance(rows, dict) or len(rows) > _MAX_ROWS:
@@ -58,10 +59,12 @@ def _validated_rows(data: object) -> dict[str, QuotaRow]:
         if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", key):
             raise ValueError("Invalid quota store flight ID.")
         if not isinstance(row, dict) or set(row) not in (
-            {"signature", "deadlines"},
-            {"signature", "deadlines", "hint"},
+            {"schema_version", "signature", "deadlines"},
+            {"schema_version", "signature", "deadlines", "hint"},
         ):
             raise ValueError("Invalid quota store flight record.")
+        if type(row["schema_version"]) is not int or row["schema_version"] != QUOTA_SCHEMA_VERSION:
+            raise ValueError("Unsupported quota store flight record version (expected 1).")
         signature = row["signature"]
         if not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature):
             raise ValueError("Invalid quota store route signature.")
@@ -140,7 +143,11 @@ class MapsQuotaStore:
                 if now_utc < datetime.fromisoformat(deadline)
             }
             if deadlines:
-                kept: QuotaRow = {"signature": row["signature"], "deadlines": deadlines}
+                kept: QuotaRow = {
+                    "schema_version": QUOTA_SCHEMA_VERSION,
+                    "signature": row["signature"],
+                    "deadlines": deadlines,
+                }
                 if (hint := row.get("hint")) and hint["provider"] in deadlines:
                     kept["hint"] = hint
                 updated[key] = kept
@@ -158,7 +165,7 @@ class MapsQuotaStore:
         if updated == self._rows:
             return
         try:
-            data = {"schema_version": _SCHEMA_VERSION, "flights": updated}
+            data = {"schema_version": QUOTA_SCHEMA_VERSION, "flights": updated}
             _validated_rows(data)
             raw = json.dumps(data, separators=(",", ":")).encode()
             if len(raw) > _MAX_BYTES:
@@ -170,9 +177,8 @@ class MapsQuotaStore:
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temporary, self.path)
-            except BaseException:
+            finally:
                 Path(temporary).unlink(missing_ok=True)
-                raise
         except (OSError, ValueError) as error:
             self.available = False
             raise QuotaError(

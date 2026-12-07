@@ -75,7 +75,13 @@ from connection_risk import (  # noqa: E402
 from host_send import REPLY_TIMEOUT_SECONDS, SendError, send_message  # noqa: E402
 from itinerary import CANCELLED, DIVERTED, Transport, parse_time  # noqa: E402
 from maps_client import MapsClient, MapsError, MapsProvider, TravelTime  # noqa: E402
-from maps_quota import MapsQuotaStore, QuotaError, QuotaHint, QuotaRow  # noqa: E402
+from maps_quota import (  # noqa: E402
+    QUOTA_SCHEMA_VERSION,
+    MapsQuotaStore,
+    QuotaError,
+    QuotaHint,
+    QuotaRow,
+)
 from notices import compose  # noqa: E402
 from notification_delivery import PHASE_BY_REASON, DeliveryStore, notification_store  # noqa: E402
 from operator_tz import READER_TIMEOUT_SECONDS, OperatorTz, read_operator_tz  # noqa: E402
@@ -1691,7 +1697,11 @@ def _query_maps_with_quota(
         hint = {"kind": "quota_refusal", "provider": next(iter(limited))}
     row: QuotaRow | None = None
     if deadlines:
-        row = {"signature": signature, "deadlines": deadlines}
+        row = {
+            "schema_version": QUOTA_SCHEMA_VERSION,
+            "signature": signature,
+            "deadlines": deadlines,
+        }
         if hint and hint["provider"] in deadlines:
             row["hint"] = hint
     try:

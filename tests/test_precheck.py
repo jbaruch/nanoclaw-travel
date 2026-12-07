@@ -3513,6 +3513,21 @@ def test_failed_early_refresh_retries_on_the_next_flight_poll(state_root: Path, 
     [
         ('{"schema_version":2,"flights":{}}', 0o600, "Restore a readable schema-1 quota file"),
         ('{"schema_version":1,"flights":{}}', 0o666, "Expected quota file mode 0600"),
+        (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "flights": {
+                        "12345": {
+                            "signature": "a" * 64,
+                            "deadlines": {"google": "2026-05-18T16:24:00Z"},
+                        }
+                    },
+                }
+            ),
+            0o600,
+            "Invalid quota store flight record",
+        ),
     ],
 )
 def test_bad_quota_store_blocks_maps_but_keeps_flight_polling(
@@ -3601,6 +3616,7 @@ def test_google_quota_survives_tomtom_success_and_next_cycle(state_root, monkeyp
         precheck._run_cycle(now_utc=first)
         quota_file = state_root / "maps-quota.json"
         data = json.loads(quota_file.read_bytes())
+        assert data["flights"]["12345"]["schema_version"] == 1
         assert data["flights"]["12345"]["deadlines"] == {
             "google": (first + timedelta(minutes=30)).isoformat()
         }
