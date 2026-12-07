@@ -333,6 +333,11 @@ class MapsClient:
             tomtom = TomTomClient.from_env(env_var=tomtom_env_var, timeout=timeout)
         return cls(api_key, timeout=timeout, tomtom=tomtom)
 
+    @property
+    def routing_providers(self) -> tuple[MapsProvider, ...]:
+        """Configured providers in normal fallback order."""
+        return ("google", "tomtom") if self._tomtom is not None else ("google",)
+
     def travel_time(
         self, origin: str, destination: str, *, skip_provider: MapsProvider | None = None
     ) -> TravelTime:

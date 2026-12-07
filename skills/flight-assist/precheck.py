@@ -1572,43 +1572,49 @@ def _maybe_query_travel_time(
     ).hexdigest()
     quota_deadlines: dict[MapsProvider, str] = {}
     hold_deadline = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
-    # Without an estimate, use the existing refresh lead to reopen routing
-    # before the latest possible leave-by. A single-provider cooldown can
-    # still be honored if another provider is available to try.
-    full_hold_deadline = min(hold_deadline, latest_leave_by - _LEAVE_BY_REFRESH_LEAD)
     if prior_recheck and prior_recheck.get("signature") == signature:
         raw_quotas = prior_recheck.get("provider_quota")
         if isinstance(raw_quotas, dict):
-            providers: tuple[MapsProvider, ...] = ("google", "tomtom")
-            for provider in providers:
+            for provider in maps.routing_providers:
                 raw_expiry = raw_quotas.get(provider)
                 if not isinstance(raw_expiry, str):
                     continue
                 expiry = _parse_iso8601(raw_expiry)
                 if expiry is not None and now_utc < expiry <= hold_deadline:
                     quota_deadlines[provider] = raw_expiry
-        if len(quota_deadlines) == 2:
-            if now_utc < full_hold_deadline:
-                return None, {"signature": signature, "provider_quota": quota_deadlines}
-            # Probe the provider whose cooldown ends first.
-            earliest = min(
-                quota_deadlines,
-                key=lambda provider: _parse_iso8601(quota_deadlines[provider]) or hold_deadline,
-            )
-            del quota_deadlines[earliest]
-        kind = prior_recheck.get("kind")
         raw_deadline = prior_recheck.get("not_before")
         not_before = _parse_iso8601(raw_deadline) if isinstance(raw_deadline, str) else None
-        if not_before is not None and now_utc < not_before:
-            if kind == "quota_hold" and not_before <= full_hold_deadline:
-                return None, prior_recheck
-            if (
-                kind is None
-                and early_recheck_allowed
-                and not_before <= now_utc + _EARLY_MAPS_RECHECK
-            ):
-                return None, prior_recheck
-    skip_provider = next(iter(quota_deadlines), None)
+        if (
+            prior_recheck.get("kind") is None
+            and early_recheck_allowed
+            and not_before is not None
+            and now_utc < not_before <= now_utc + _EARLY_MAPS_RECHECK
+        ):
+            return None, prior_recheck
+
+    skip_provider: MapsProvider | None = None
+    probe: MapsProvider | None = None
+    if len(quota_deadlines) == 2:
+        # With no available provider, probe just one. Prefer the alternate
+        # after any failed probe, even if a timeout left the earlier expiry unchanged.
+        last_probe = prior_recheck.get("last_recovery_probe") if prior_recheck else None
+        last_quota = prior_recheck.get("last_quota_provider") if prior_recheck else None
+        probe = min(
+            quota_deadlines,
+            key=lambda provider: (
+                provider == last_probe,
+                _parse_iso8601(quota_deadlines[provider]) or hold_deadline,
+                provider == last_quota,
+            ),
+        )
+        skip_provider = "tomtom" if probe == "google" else "google"
+    elif quota_deadlines:
+        cooling = next(iter(quota_deadlines))
+        if cooling == "google" and maps.routing_providers == ("google",):
+            probe = "google"
+        else:
+            skip_provider = cooling
+
     recheck: dict = {"signature": signature}
     try:
         if skip_provider is None:
@@ -1623,28 +1629,28 @@ def _maybe_query_travel_time(
             f"flight-assist precheck: maps {label}: {maps_err}",
             file=sys.stderr,
         )
-        if is_quota_limited(maps_err):
-            if skip_provider is None:
-                if full_hold_deadline <= now_utc:
-                    return None, None
-                return None, {
-                    "signature": signature,
-                    "not_before": full_hold_deadline.isoformat(),
-                    "kind": "quota_hold",
-                }
-            other: MapsProvider = "tomtom" if skip_provider == "google" else "google"
-            if hold_deadline > now_utc:
-                quota_deadlines[other] = hold_deadline.isoformat()
-        elif (
-            isinstance(maps_err, MapsError)
-            and maps_err.quota_provider is not None
-            and hold_deadline > now_utc
-        ):
-            quota_deadlines[maps_err.quota_provider] = hold_deadline.isoformat()
+        if hold_deadline > now_utc:
+            limited: tuple[MapsProvider, ...] = ()
+            if is_quota_limited(maps_err):
+                # An unfiltered quota error means every configured provider refused.
+                if skip_provider is None:
+                    limited = maps.routing_providers
+                else:
+                    limited = ("tomtom",) if skip_provider == "google" else ("google",)
+            elif isinstance(maps_err, MapsError) and maps_err.quota_provider is not None:
+                limited = (maps_err.quota_provider,)
+            for provider in limited:
+                quota_deadlines[provider] = hold_deadline.isoformat()
+            if probe is None and len(quota_deadlines) == 2 and len(limited) == 1:
+                recheck["last_quota_provider"] = limited[0]
         if quota_deadlines:
             recheck["provider_quota"] = quota_deadlines
+            if probe is not None:
+                recheck["last_recovery_probe"] = probe
             return None, recheck
         return None, None
+    if probe is not None:
+        del quota_deadlines[probe]
     seconds = result.in_traffic_seconds or result.duration_seconds
     if quota_deadlines:
         recheck["provider_quota"] = quota_deadlines
