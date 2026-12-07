@@ -1222,12 +1222,15 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
         (True, "address"),
         (True, "check-in day"),
         (True, "missing verdict and Maps error"),
+        (True, "new first stop"),
+        (True, "same-hotel Maps error"),
     ],
 )
 def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_alias, change):
     import conference_attendance
     from conference_attendance import Attendance, AttendanceDay
-    from drive_decision import load_verdicts
+    from drive_decision import VERDICT_FLY, load_verdicts
+    from trip_key import trip_key
 
     real_meetings = reconcile_sweep.meeting_desired_blocks
     real_build = reconcile_sweep.build_plan
@@ -1239,6 +1242,7 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
     monkeypatch.setattr(reconcile_sweep._EVVehicles, "vehicle", lambda *_: None)
 
     home, hotel, room = "12 Example St", "Hotel address", "Conference room"
+    first_stop = "Off-site venue"
     lodging_only = change in ("address", "check-in day")
     row = Attendance(
         id="conference",
@@ -1276,16 +1280,17 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         "start": {"dateTime": "2026-09-12T16:00:00Z"},
         "end": {"dateTime": "2026-09-12T17:00:00Z"},
     }
-    monkeypatch.setattr(
-        _EmptyFetcher, "fetch_window", lambda self, **_: [] if lodging_only else [event]
-    )
+    events = [] if lodging_only else [event]
+    monkeypatch.setattr(_EmptyFetcher, "fetch_window", lambda self, **_: events)
     owned, plans, calls = [], [], []
     skipped = []
+    held = []
     monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
 
-    def finish(plan, diagnostics, *_, **_kw):
+    def finish(plan, diagnostics, *_, **kwargs):
         plans.append(plan)
         skipped[:] = diagnostics
+        held[:] = kwargs["held"]
         return {"data": {}}
 
     monkeypatch.setattr(reconcile_sweep, "finish_sweep", finish)
@@ -1305,6 +1310,11 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         if fail_outbound and pair == (home, hotel):
             return {"status": "UNKNOWN_ERROR"}
         seconds, meters = {(hotel, hotel): (0, 0), (hotel, room): (30, 150)}.get(pair, (1800, 1000))
+        if len(plans) == 1 and change == "new first stop":
+            if pair == (home, hotel):
+                seconds = 8 * 3600  # warm classification now says fly
+            elif pair == (first_stop, hotel):
+                seconds = 10 * 3600  # only a confirmed driven trip bypasses this cap
         if pair == fresh_outbound:
             seconds = 2400
         element = {
@@ -1340,11 +1350,56 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         monkeypatch.setattr(reconcile_sweep, "load_verdicts", lambda _: {})
         fail_outbound = True
         expected = [(home, hotel)]
+    elif change == "new first stop":
+        events.insert(
+            0,
+            {
+                "id": "first-stop",
+                "summary": "Off-site appointment",
+                "location": first_stop,
+                "start": {"dateTime": "2026-09-12T13:00:00Z"},
+                "end": {"dateTime": "2026-09-12T13:45:00Z"},
+            },
+        )
+        expected = [(home, hotel), (hotel, first_stop), (first_stop, hotel)]
+    elif change == "same-hotel Maps error":
+        schedule.extend(
+            [
+                {
+                    "type": "Trip",
+                    "summary": "Earlier stay",
+                    "start": "2026-09-11",
+                    "end": "2026-09-11",
+                },
+                {**schedule[1], "start": "2026-09-11T20:00:00Z"},
+                {**schedule[2], "start": "2026-09-11T22:00:00Z"},
+            ]
+        )
+        fail_outbound = True
+        expected = [(home, hotel)]
     if lodging_only:
         fresh_outbound = expected[0]
 
     calls.clear()
     warm = reconcile_sweep._run_sweep()
+    if change == "new first stop":
+        assert {entry.desired.kind for entry in plans[-1].creates} == {"meeting_outbound"}
+        assert {entry.event_id for entry in plans[-1].deletes} == {
+            "lodging_outbound",
+            "lodging_return",
+        }
+        assert any(
+            leg.key == ("first-stop", "meeting_return") and "missing booking?" in leg.reason
+            for leg in held
+        )
+        verdict = load_verdicts(HalfHourLater.now(UTC))[trip_key("Conference", "2026-09-12")]
+        assert verdict.verdict == VERDICT_FLY
+    elif change == "same-hotel Maps error":
+        assert {leg.key for leg in held if "home→lodging route failed" in leg.reason} == {
+            (trip_key(summary, day), kind)
+            for summary, day in (("Earlier stay", "2026-09-11"), ("Conference", "2026-09-12"))
+            for kind in ("lodging_outbound", "lodging_return")
+        }
     assert calls == expected
     assert warm["data"]["distance_matrix_attempts"] == len(expected)
     if lodging_only:
@@ -1352,7 +1407,7 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         assert (outbound.origin, outbound.destination) == fresh_outbound
         assert outbound.baseline_seconds == 2400
         assert not plans[-1].deletes
-    else:
+    elif change != "new first stop":
         assert plans[-1].is_noop
     if fail_outbound:
         assert any("home→lodging route failed" in line for line in skipped)

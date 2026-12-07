@@ -33,7 +33,7 @@ import os
 import re
 import sys
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
@@ -66,6 +66,8 @@ from itinerary import (  # noqa: E402
     Transport,
 )
 from lodging_source import (  # noqa: E402
+    DriveTrip,
+    classification_drives,
     context_from_blocks,
     driving_trips,
     find_drive_trips,
@@ -89,6 +91,7 @@ from tripit_flights import flights_from_schedule  # noqa: E402
 from unplanned_notices import due_notices  # noqa: E402
 
 if TYPE_CHECKING:
+    from conference_attendance import Attendance
     from maps_client import MapsClient, TravelTime
 
 RouteFn = Callable[[str, str], "timedelta | None"]
@@ -223,6 +226,44 @@ def attendance_nearby(
                 meters = None
             asked[pair] = isinstance(meters, (int, float)) and 0 <= meters <= radius_meters
     return frozenset(pair for pair, near in asked.items() if near)
+
+
+def _no_meeting_drives(
+    events: list[dict],
+    attendances: tuple[Attendance, ...],
+    venue_near: frozenset[tuple[str, str]],
+) -> bool:
+    """Whether current meeting inputs rule out a new lodging stop.
+
+    One on-site attendance group needs neither anchor legs nor bridges. Be
+    conservative otherwise: an outside event can create a bridge even when
+    the other event is an exact on-site alias.
+    """
+    from conference_attendance import attendance_for
+    from scan import _is_virtual, _parse_event
+
+    group = None
+    for raw in events:
+        event = _parse_event(raw)
+        if (
+            not isinstance(raw, dict)
+            or event.marker is not None
+            or event.all_day
+            or event.cancelled
+            or event.declined
+            or event.start is None
+            or event.end is None
+            or not event.location
+            or _is_virtual(event.location)
+        ):
+            continue
+        matched = attendance_for(
+            attendances, raw.get("id"), event.location, event.start, event.end, near=venue_near
+        )
+        if matched is None or (group is not None and matched != group):
+            return False
+        group = matched
+    return True
 
 
 def make_route(
@@ -1651,6 +1692,7 @@ def _plan_lodging_legs(
     meeting_blocks: list[DesiredBlock],
     verdicts: dict | None = None,
     admission: RouteAdmission | None = None,
+    classification: Mapping[DriveTrip, timedelta | None] | None = None,
 ) -> tuple[list[DesiredBlock], list[str], list[str], list[DesiredBlock], list[HeldLeg]]:
     """Plan the getting-there legs of every flight-less trip. The I/O half.
 
@@ -1689,6 +1731,7 @@ def _plan_lodging_legs(
         contexts=context_from_blocks(trips, meeting_blocks),
         now=now,
         admission=admission,
+        classification=classification,
     )
 
     questions: list[str] = []
@@ -1825,7 +1868,8 @@ def _run_sweep() -> dict:
     # round trip, not one per leg. Bounded by the maps client's per-call timeout,
     # not a routing deadline (#211).
     route_distances: dict[tuple[str, str], float] = {}
-    route = make_route(maps, distances=route_distances)
+    route_cache: dict[tuple[str, str], timedelta | None] = {}
+    route = make_route(maps, cache=route_cache, distances=route_distances)
 
     # --- flight sources: byAir records + TripIt segments (R2 union) ---
     records = [
@@ -1977,17 +2021,33 @@ def _run_sweep() -> dict:
         now=now,
         needs_live_route=vehicles.needs_live_route if busy_windows is not None else None,
     )
+    venue_near: frozenset[tuple[str, str]] = frozenset()
+    if home:
+        from conference_attendance import DEFAULT_VENUE_RADIUS_METERS
+
+        radius = config.get("venue_radius_meters", DEFAULT_VENUE_RADIUS_METERS)
+        if isinstance(radius, bool) or not isinstance(radius, int) or radius < 0:
+            raise ValueError("venue_radius_meters must be a non-negative integer; repair config")
+        venue_near = attendance_nearby(events, attendances, maps, radius)
+
+    # Commutes do not need a drive verdict. Plan them first so they can rule
+    # out check-in span reuse and their current route results are already known.
+    attendance_blocks, attendance_skipped, attendance_held = attendance_desired_blocks(
+        attendances,
+        itinerary=itinerary,
+        route=route,
+        now=now,
+        window=SWEEP_WINDOW,
+        busy_windows=busy_windows,
+        admission=admission,
+    )
+    classification = None
     if home:
         skips = load_active_skips(now)
 
         def anchor_for(at: datetime) -> tuple[str | None, str | None]:
             return meeting_anchor(itinerary, at)
 
-        from conference_attendance import DEFAULT_VENUE_RADIUS_METERS
-
-        radius = config.get("venue_radius_meters", DEFAULT_VENUE_RADIUS_METERS)
-        if isinstance(radius, bool) or not isinstance(radius, int) or radius < 0:
-            raise ValueError("venue_radius_meters must be a non-negative integer; repair config")
         # A trip the operator DRIVES to is resolved before the meeting side, so
         # that trip's own events are spared the away-suppression: with a
         # check-in stamped after the first event the anchor resolves home, the
@@ -1998,12 +2058,24 @@ def _run_sweep() -> dict:
         # them. Two reads straddling the store's own prune could disagree about
         # an operator answer within one sweep (#243 review).
         sweep_verdicts = load_verdicts(now)
+        trips = find_drive_trips(schedule, now=now, window=SWEEP_WINDOW)
+        classification = classification_drives(
+            trips,
+            home=home,
+            route=route,
+            route_cache=route_cache,
+            verdicts=sweep_verdicts,
+            admission=admission
+            if trips and _no_meeting_drives(events, attendances, venue_near)
+            else None,
+            contexts=context_from_blocks(trips, attendance_blocks),
+        )
         driving = driving_trips(
-            find_drive_trips(schedule, now=now, window=SWEEP_WINDOW),
+            trips,
             route=route,
             home_address=home,
             verdicts=sweep_verdicts,
-            admission=admission,
+            classification=classification,
         )
 
         def unreachable(meeting: MeetingClass, origin: str) -> bool:
@@ -2024,7 +2096,7 @@ def _run_sweep() -> dict:
             flight_windows=[],
             flight_summaries=[],
             attendances=attendances,
-            venue_near=attendance_nearby(events, attendances, maps, radius),
+            venue_near=venue_near,
             return_anchor_for=anchor_for
             if any(row.schema_version == 2 for row in attendances)
             else None,
@@ -2060,15 +2132,6 @@ def _run_sweep() -> dict:
             "user_profile current_home both empty) — see #162"
         ]
 
-    attendance_blocks, attendance_skipped, attendance_held = attendance_desired_blocks(
-        attendances,
-        itinerary=itinerary,
-        route=route,
-        now=now,
-        window=SWEEP_WINDOW,
-        busy_windows=busy_windows,
-        admission=admission,
-    )
     meeting_blocks.extend(attendance_blocks)
     meeting_skipped.extend(attendance_skipped)
     meeting_held.extend(attendance_held)
@@ -2091,6 +2154,7 @@ def _run_sweep() -> dict:
         meeting_blocks=meeting_blocks,
         verdicts=sweep_verdicts,
         admission=admission,
+        classification=classification,
     )
 
     # Validate freshness against the location read, not the start of the sweep.
