@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.40 — 2026-12-07
+
+- Flight Assist tracks Maps quota cooldowns per provider. Eligible polls can still probe for a fresh route estimate so a quota refusal does not suppress a timely leave-by reminder (#427).
+
 ## 0.3.39 — 2026-12-07
 
 - Avoid redundant Distance Matrix calls on unchanged Drive Engine sweeps by reusing route and lodging estimates during planning (#428).
