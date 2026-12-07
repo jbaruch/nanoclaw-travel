@@ -3,9 +3,6 @@ name: Review & Publish Tile
 on:
   push:
     branches: [main]
-    paths:
-      - '.tessl-plugin/plugin.json'
-      - 'agent-plugin.yaml'
   workflow_dispatch:
 
 permissions: {}
