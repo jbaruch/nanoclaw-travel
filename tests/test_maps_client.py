@@ -12,6 +12,7 @@ import json
 import sys
 import urllib.error
 import urllib.parse
+from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -231,6 +232,94 @@ def test_malformed_response_missing_duration_raises_maps_error(client):
 
 
 # --- TomTom backup -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("error", "is_quota"),
+    [
+        (MapsError("OVER_QUERY_LIMIT", "synthetic"), True),
+        (urllib.error.HTTPError("https://fixture.invalid", 429, "quota", Message(), None), True),
+        (MapsError("REQUEST_DENIED", "not quota: OVER_QUERY_LIMIT"), False),
+        (urllib.error.URLError("synthetic timeout"), False),
+    ],
+)
+def test_both_quota_callbacks_observe_google_before_successful_fallback(error, is_quota):
+    backup = TomTomClient(SYNTH_TOMTOM_KEY)
+    client = MapsClient(SYNTH_KEY, tomtom=backup)
+    drive_callback = MagicMock()
+    flight_callback = MagicMock()
+    estimate = TravelTime(600, 600, 1.0, 10000, "home", "airport", "tomtom")
+
+    def fallback(origin, destination):
+        if is_quota:
+            drive_callback.assert_called_once_with()
+            flight_callback.assert_called_once_with("google")
+        else:
+            drive_callback.assert_not_called()
+            flight_callback.assert_not_called()
+        return estimate
+
+    with (
+        patch.object(client, "_google_travel_time", side_effect=error) as google,
+        patch.object(backup, "travel_time", side_effect=fallback) as tomtom,
+    ):
+        assert client.routing_providers == ("google", "tomtom")
+        assert (
+            client.travel_time(
+                "home", "airport", on_google_quota=drive_callback, on_quota=flight_callback
+            )
+            is estimate
+        )
+        google.assert_called_once_with("home", "airport")
+        tomtom.assert_called_once_with("home", "airport")
+
+
+def test_both_tomtom_only_interfaces_report_429_to_flight_only():
+    backup = TomTomClient(SYNTH_TOMTOM_KEY)
+    client = MapsClient(SYNTH_KEY, tomtom=backup)
+    drive_callback = MagicMock()
+    flight_callback = MagicMock()
+    quota = urllib.error.HTTPError("https://fixture.invalid", 429, "quota", Message(), None)
+    with (
+        patch.object(client, "_google_travel_time") as google,
+        patch.object(backup, "travel_time", side_effect=quota) as tomtom,
+    ):
+        with pytest.raises(urllib.error.HTTPError) as drive_error:
+            client.travel_time(
+                "home", "airport", skip_provider="google", on_google_quota=drive_callback
+            )
+        with pytest.raises(urllib.error.HTTPError) as flight_error:
+            client.travel_time("home", "airport", only_provider="tomtom", on_quota=flight_callback)
+        assert drive_error.value is flight_error.value is quota
+        google.assert_not_called()
+        assert tomtom.call_count == 2
+        drive_callback.assert_not_called()
+        flight_callback.assert_called_once_with("tomtom")
+
+
+def test_google_only_reports_quota_without_falling_back():
+    backup = TomTomClient(SYNTH_TOMTOM_KEY)
+    client = MapsClient(SYNTH_KEY, tomtom=backup)
+    report = MagicMock()
+    quota = MapsError("OVER_QUERY_LIMIT", "synthetic")
+    with (
+        patch.object(client, "_google_travel_time", side_effect=quota) as google,
+        patch.object(backup, "travel_time") as tomtom,
+        pytest.raises(MapsError) as caught,
+    ):
+        client.travel_time("home", "airport", only_provider="google", on_quota=report)
+    assert caught.value is quota
+    google.assert_called_once_with("home", "airport")
+    tomtom.assert_not_called()
+    report.assert_called_once_with("google")
+
+
+def test_skip_google_without_tomtom_does_not_dispatch(client):
+    with pytest.raises(MapsError) as caught:
+        client.travel_time("home", "airport", skip_provider="google")
+    assert caught.value.status == "NO_BACKUP"
+    assert client.routing_providers == ("google",)
+    assert client.distance_matrix_attempts == 0
 
 
 def _tomtom_geocode_response(

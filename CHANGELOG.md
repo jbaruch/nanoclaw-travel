@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.43 — 2026-12-07
+
+- Keep Flight Assist from repeating routing requests after a provider quota refusal while preserving fallback and pending notice delivery. Existing flight state stays on schema 9.
+
 ## 0.3.42 — 2026-12-07
 
 - Stop retrying Google Distance Matrix within a Drive Engine sweep after an explicit quota refusal, and skip unnecessary routes for virtual, all-day, declined, or cancelled calendar rows. Preserve the existing calendar plan when fallback cannot resolve a trip.

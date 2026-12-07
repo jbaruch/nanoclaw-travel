@@ -74,7 +74,14 @@ from connection_risk import (  # noqa: E402
 # The co-shipped bundle path must be inserted before this import.
 from host_send import REPLY_TIMEOUT_SECONDS, SendError, send_message  # noqa: E402
 from itinerary import CANCELLED, DIVERTED, Transport, parse_time  # noqa: E402
-from maps_client import MapsClient, MapsError  # noqa: E402
+from maps_client import MapsClient, MapsError, MapsProvider, TravelTime  # noqa: E402
+from maps_quota import (  # noqa: E402
+    QUOTA_SCHEMA_VERSION,
+    MapsQuotaStore,
+    QuotaError,
+    QuotaHint,
+    QuotaRow,
+)
 from notices import compose  # noqa: E402
 from notification_delivery import PHASE_BY_REASON, DeliveryStore, notification_store  # noqa: E402
 from operator_tz import READER_TIMEOUT_SECONDS, OperatorTz, read_operator_tz  # noqa: E402
@@ -139,6 +146,7 @@ _TIME_TO_LEAVE_QUERY_WINDOW_HOURS = 6
 # the last projected leave-by. This is admission metadata, never a drive estimate
 # to use for a notice.
 _EARLY_MAPS_RECHECK = timedelta(minutes=30)
+_MAPS_QUOTA_HOLD = timedelta(minutes=30)
 _LEAVE_BY_REFRESH_LEAD = timedelta(minutes=30)
 
 # Per-call timeout for the byAir HTTP client inside `_run_cycle`. The outer
@@ -380,9 +388,16 @@ def _run_cycle(
     poll_failures: set[int] | None = None,
 ) -> list[dict]:
     failed = poll_failures if poll_failures is not None else set()
-    active = list(dict.fromkeys(read_active_flights()))
     with notification_store(now_utc=now_utc) as delivery:
-        delivery.prune(active_ids=set(active))
+        active = list(dict.fromkeys(read_active_flights()))
+        active_ids = set(active)
+        delivery.prune(active_ids=active_ids)
+        try:
+            quota = MapsQuotaStore.load()
+            quota.prune(now_utc=now_utc, active_ids=active_ids)
+        except QuotaError as error:
+            print(f"flight-assist precheck: Maps unavailable. {error}", file=sys.stderr)
+            quota = None
         verified: set[int] = set()
         events, excluded = _collect_cycle(
             now_utc=now_utc,
@@ -392,6 +407,7 @@ def _run_cycle(
             delivery=delivery,
             active_flight_ids=active,
             verified_ids=verified,
+            quota=quota,
         )
         removed = {
             item["flight_id"] for item in events if item["event"]["reason"] == "removed_upstream"
@@ -407,7 +423,7 @@ def _run_cycle(
             is_current=lambda fid, event: _notice_is_current(fid, event, now_utc),
         )
         return delivery.due(
-            active_ids=set(active), excluded_ids=excluded - removed, removed_ids=removed
+            active_ids=active_ids, excluded_ids=excluded - removed, removed_ids=removed
         )
 
 
@@ -582,6 +598,7 @@ def _collect_cycle(
     delivery: DeliveryStore,
     active_flight_ids: list[int],
     verified_ids: set[int],
+    quota: MapsQuotaStore | None,
 ) -> tuple[list[dict], set[int]]:
     """Execute one precheck cycle, return aggregated wake events.
 
@@ -613,7 +630,7 @@ def _collect_cycle(
     min_transfer_minutes = _resolve_min_transfer_minutes(config)
 
     byair = ByAirClient.from_env(timeout=_BYAIR_CALL_TIMEOUT_SECONDS)
-    maps = _maybe_maps_client()  # None when GOOGLE_MAPS_API_KEY unset
+    maps = _maybe_maps_client() if quota is not None else None
 
     aggregated_events: list[dict] = []
     # Per `coding-policy: stateful-artifacts` — on-disk state is a
@@ -709,7 +726,8 @@ def _collect_cycle(
                 flight_id=flight_id,
                 now_utc=now_utc,
                 byair=byair,
-                maps=maps,
+                maps=maps if quota is not None and quota.available else None,
+                quota=quota,
                 time_to_leave_origin=cycle_origin,
                 resolve_operator_tz=resolve_operator_tz,
                 resolve_gps=lambda: cycle_gps,
@@ -1129,6 +1147,7 @@ def _process_flight(
     now_utc: datetime,
     byair: ByAirClient,
     maps: MapsClient | None,
+    quota: MapsQuotaStore | None,
     time_to_leave_origin: Callable[[dict[int, dict]], str | None],
     delivery: DeliveryStore,
     verified_ids: set[int],
@@ -1332,6 +1351,8 @@ def _process_flight(
         else:
             travel_time_seconds, traffic_recheck = _maybe_query_travel_time(
                 maps=maps,
+                quota=quota,
+                flight_id=flight_id,
                 resolve_origin=lambda: time_to_leave_origin({flight_id: new_snapshot}),
                 raw_flight=raw_flight,
                 scheduled_dep_time=scheduled_dep_time,
@@ -1518,6 +1539,8 @@ def _departure_coords_for_presence(
 def _maybe_query_travel_time(
     *,
     maps: MapsClient | None,
+    quota: MapsQuotaStore | None,
+    flight_id: int,
     resolve_origin: Callable[[], str | None],
     raw_flight: dict,
     scheduled_dep_time: str | None,
@@ -1534,7 +1557,7 @@ def _maybe_query_travel_time(
     change can re-query on this very poll. Failures clear the early gate and
     leave the next flight poll free to retry.
     """
-    if maps is None or not _in_travel_query_window(departure, now_utc):
+    if maps is None or quota is None or not _in_travel_query_window(departure, now_utc):
         return None, None
     booked_departure = _parse_iso8601(scheduled_dep_time)
     # Even a zero-minute drive cannot turn this poll into a timely warning.
@@ -1574,23 +1597,15 @@ def _maybe_query_travel_time(
         not_before = _parse_iso8601(raw_deadline) if isinstance(raw_deadline, str) else None
         if not_before is not None and now_utc < not_before <= now_utc + _EARLY_MAPS_RECHECK:
             return None, prior_recheck
-    try:
-        result = maps.travel_time(origin=origin, destination=destination)
-    except MapsError as maps_err:
-        print(
-            f"flight-assist precheck: maps error for flight: {maps_err}",
-            file=sys.stderr,
-        )
-        return None, None
-    except urllib.error.URLError as transport_err:
-        # Transient transport failure to Google (network, DNS, API down).
-        # Degrade just this maps query — return None so time_to_leave
-        # defers to the next cycle. Per `coding-policy: error-handling`
-        # "Specific Exceptions" + "Graceful Fallback".
-        print(
-            f"flight-assist precheck: maps transport error: {transport_err}",
-            file=sys.stderr,
-        )
+    # Quota admission follows the flight and airport, not the origin or the
+    # inputs that determine traffic freshness.
+    quota_signature = sha256(
+        json.dumps([destination, dep_airport.get("id"), dep_airport.get("code")]).encode()
+    ).hexdigest()
+    result = _query_maps_with_quota(
+        maps, quota, flight_id, quota_signature, origin, destination, now_utc, latest_leave_by
+    )
+    if result is None:
         return None, None
     seconds = result.in_traffic_seconds or result.duration_seconds
     if not early_recheck_allowed or seconds is None:
@@ -1600,6 +1615,101 @@ def _maybe_query_travel_time(
     if not_before <= now_utc:
         return seconds, None
     return seconds, {"signature": signature, "not_before": not_before.isoformat()}
+
+
+def _query_maps_with_quota(
+    maps: MapsClient,
+    quota: MapsQuotaStore,
+    flight_id: int,
+    signature: str,
+    origin: str,
+    destination: str,
+    now_utc: datetime,
+    latest_leave_by: datetime,
+) -> TravelTime | None:
+    providers = getattr(maps, "routing_providers", ())
+    if not isinstance(providers, tuple):
+        providers = ()
+    prior = quota.get(flight_id)
+    if prior and prior["signature"] != signature:
+        prior = None
+    deadlines: dict[MapsProvider, str] = {}
+    if prior:
+        # Apply the current poll's cap to new refusals, not recorded deadlines.
+        deadlines = {
+            provider: deadline
+            for provider, deadline in prior["deadlines"].items()
+            if provider in providers and now_utc < datetime.fromisoformat(deadline)
+        }
+    hint: QuotaHint | None = prior.get("hint") if prior else None
+    only: MapsProvider | None = None
+    probe = bool(deadlines) and len(deadlines) == len(providers)
+    if probe:
+        only = min(
+            deadlines,
+            key=lambda provider: (
+                hint == {"kind": "failed_probe", "provider": provider},
+                datetime.fromisoformat(deadlines[provider]),
+                hint == {"kind": "quota_refusal", "provider": provider},
+                provider,
+            ),
+        )
+    elif deadlines:
+        only = next(provider for provider in providers if provider not in deadlines)
+
+    limited: set[MapsProvider] = set()
+
+    def attempt(provider: MapsProvider | None) -> TravelTime | None:
+        try:
+            if providers:
+                return maps.travel_time(
+                    origin=origin,
+                    destination=destination,
+                    only_provider=provider,
+                    on_quota=limited.add,
+                )
+            return maps.travel_time(origin=origin, destination=destination)
+        except (MapsError, urllib.error.URLError) as error:
+            label = "error for flight" if isinstance(error, MapsError) else "transport error"
+            print(f"flight-assist precheck: maps {label}: {error}", file=sys.stderr)
+            return None
+
+    result = attempt(only)
+    if result is None and only is not None and deadlines and not probe and not limited:
+        # A failed recovery probe has already used this hold's retry.
+        alternate = next(iter(deadlines))
+        if hint != {"kind": "failed_probe", "provider": alternate}:
+            only = alternate
+            probe = True
+            result = attempt(only)
+
+    if result is not None and only is not None:
+        deadlines.pop(only, None)
+    new_deadline = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
+    if new_deadline > now_utc:
+        for provider in limited:
+            previous = deadlines.get(provider)
+            if previous is None or new_deadline > datetime.fromisoformat(previous):
+                deadlines[provider] = new_deadline.astimezone(UTC).isoformat()
+    if probe and result is None and only is not None:
+        hint = {"kind": "failed_probe", "provider": only}
+    elif len(deadlines) == 2 and len(limited) == 1:
+        hint = {"kind": "quota_refusal", "provider": next(iter(limited))}
+    row: QuotaRow | None = None
+    if deadlines:
+        row = {
+            "schema_version": QUOTA_SCHEMA_VERSION,
+            "signature": signature,
+            "deadlines": deadlines,
+        }
+        if hint and hint["provider"] in deadlines:
+            row["hint"] = hint
+    try:
+        quota.update(flight_id, row)
+    except QuotaError as error:
+        print(f"flight-assist precheck: Maps unavailable. {error}", file=sys.stderr)
+        return None
+    return result
 
 
 def _trim_to_snapshot(raw_flight: dict) -> dict:
