@@ -572,7 +572,7 @@ def test_definitive_failure_is_shared_by_both_sweep_callers(
         ("MALFORMED_RESPONSE", {"status": "OK", "rows": []}),
     ],
 )
-def test_sweep_maps_does_not_cache_non_definitive_google_failures(monkeypatch, status, payload):
+def test_sweep_maps_shares_non_definitive_google_failures(monkeypatch, status, payload):
     import maps_client
 
     monkeypatch.setattr(maps_client, "_get_json", lambda _url, _timeout: payload)
@@ -584,7 +584,31 @@ def test_sweep_maps_does_not_cache_non_definitive_google_failures(monkeypatch, s
         with pytest.raises(MapsError) as exc:
             maps.travel_time(*pair)
         assert exc.value.status == status
+        assert not exc.value.definitive_no_route
+    assert client.distance_matrix_attempts == 1
+    with pytest.raises(MapsError, match=status):
+        maps.travel_time(*pair[::-1])
     assert client.distance_matrix_attempts == 2
+
+
+def test_sweep_maps_shares_transport_failure(monkeypatch):
+    import maps_client
+
+    def timed_out(_url, _timeout):
+        raise URLError(TimeoutError("Google timed out"))
+
+    monkeypatch.setattr(maps_client, "_get_json", timed_out)
+    client = maps_client.MapsClient("offline")
+    maps = reconcile_sweep._SweepMaps(client)
+    pair = ("100 Venue Street", "300 Outside Street")
+
+    with pytest.raises(URLError):
+        maps.travel_time(*pair)
+    with pytest.raises(MapsError) as exc:
+        maps.travel_time(*pair)
+    assert not exc.value.definitive_no_route
+    assert client.distance_matrix_attempts == 1
+    assert not maps.quota_unknown_pairs
 
 
 @pytest.mark.parametrize("quota", ["OVER_QUERY_LIMIT", "429"])
@@ -639,13 +663,20 @@ def test_sweep_google_quota_holds_dispatch_even_when_backup_succeeds(monkeypatch
 
     assert maps.quota_unknown_pairs == (set() if backup == "success" else {refused, later})
     assert maps.travel_time(*cached) is known
-    assert calls == [("google", cached), ("google", refused)] + (
-        [("tomtom", refused), ("tomtom", refused), ("tomtom", later)] if backup != "missing" else []
-    )
+    expected = [("google", cached), ("google", refused)]
+    if backup != "missing":
+        expected.append(("tomtom", refused))
+        if backup != "success":
+            expected.append(("tomtom", refused))
+        expected.append(("tomtom", later))
+    assert calls == expected
     assert client.distance_matrix_attempts == 2
     if backup == "success":
-        assert make_route(maps)("venue", "SFO airport") is None
-        assert maps.quota_unknown_pairs == {("venue", "SFO airport")}
+        airport_pair = ("venue", "SFO airport")
+        assert maps.travel_time(*airport_pair).source == "tomtom"
+        assert make_route(maps)(*airport_pair) is None
+        assert calls == [*expected, ("tomtom", airport_pair)]
+        assert maps.quota_unknown_pairs == {airport_pair}
         assert client.distance_matrix_attempts == 2
     # Drive's hold must not change a raw caller's provider selection.
     assert client.travel_time(*refused).source == "google"
@@ -657,7 +688,7 @@ def test_sweep_google_quota_holds_dispatch_even_when_backup_succeeds(monkeypatch
     ("google_transient", "backup_status"),
     [(True, "no-route"), (False, "timeout"), (True, "timeout"), (False, "quota")],
 )
-def test_sweep_maps_mixed_failures_can_recover(monkeypatch, google_transient, backup_status):
+def test_sweep_maps_mixed_failures_retry_next_sweep(monkeypatch, google_transient, backup_status):
     import maps_client
 
     calls = []
@@ -689,7 +720,9 @@ def test_sweep_maps_mixed_failures_can_recover(monkeypatch, google_transient, ba
         maps.travel_time(*pair)
     assert exc.value.status == "ALL_PROVIDERS_FAILED"
     assert not exc.value.definitive_no_route
-    assert make_route(maps)(*pair) == timedelta(seconds=300)
+    assert make_route(maps)(*pair) is None
+    assert calls == ["google", "tomtom"]
+    assert make_route(reconcile_sweep._SweepMaps(client))(*pair) == timedelta(seconds=300)
     assert calls == ["google", "tomtom", "google"]
     assert client.distance_matrix_attempts == 2
     assert not maps.quota_unknown_pairs

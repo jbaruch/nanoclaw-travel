@@ -155,8 +155,8 @@ class _SweepMaps:
 
     def __init__(self, maps: MapsClient):
         self._maps = maps
-        self._google: dict[tuple[str, str], TravelTime] = {}
-        self._no_routes: dict[tuple[str, str], tuple[str, str]] = {}
+        self._estimates: dict[tuple[str, str], TravelTime] = {}
+        self._failures: dict[tuple[str, str], tuple[str, str, bool]] = {}
         self._google_held = False
         self.quota_unknown_pairs: set[tuple[str, str]] = set()
 
@@ -168,11 +168,11 @@ class _SweepMaps:
         from maps_client import MapsError
 
         key = (origin, destination)
-        if key in self._google:
-            return self._google[key]
-        if key in self._no_routes:
-            status, message = self._no_routes[key]
-            raise MapsError(status, message, definitive_no_route=True)
+        if key in self._estimates:
+            return self._estimates[key]
+        if key in self._failures:
+            status, message, definitive = self._failures[key]
+            raise MapsError(status, message, definitive_no_route=definitive)
         try:
             if self._google_held:
                 estimate = self._maps.travel_time(origin, destination, skip_provider="google")
@@ -185,14 +185,17 @@ class _SweepMaps:
                 # TomTom alone cannot prove no route while Google is withheld.
                 self.quota_unknown_pairs.add(key)
                 raise MapsError("SWEEP_QUOTA_HELD", "Routing unknown with Google held") from exc
-            if isinstance(exc, MapsError) and exc.definitive_no_route:
-                self._no_routes[key] = (exc.status, exc.message)
+            # Share the exhausted attempt with other sweep callers, without
+            # promoting an unknown result to no-route evidence.
+            if isinstance(exc, MapsError):
+                self._failures[key] = (exc.status, exc.message, exc.definitive_no_route)
+            else:
+                self._failures[key] = ("SWEEP_ROUTE_UNKNOWN", str(exc), False)
             raise
-        # Keep admission and caching separate: a backup estimate is not a
-        # Google cache hit, and it cannot ground a text-airport drive.
-        if estimate.source == "google":
-            self._google[key] = estimate
-        elif self._google_held and _has_text_airport(key):
+        # Share the estimate unchanged. The router still requires a Google
+        # source for a text-airport drive.
+        self._estimates[key] = estimate
+        if estimate.source != "google" and self._google_held and _has_text_airport(key):
             self.quota_unknown_pairs.add(key)
         else:
             self.quota_unknown_pairs.discard(key)
