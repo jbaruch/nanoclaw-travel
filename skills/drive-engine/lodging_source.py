@@ -47,7 +47,7 @@ here reads a clock, a file, or the network — `now` arrives as an argument.
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -357,12 +357,91 @@ def effective_verdict(trip: DriveTrip, drive: timedelta, verdicts: dict[str, Tri
     return classify_drive(drive)
 
 
+def _classification_span(
+    trip: DriveTrip,
+    home: str,
+    verdicts: dict[str, TripVerdict],
+    admission: RouteAdmission,
+) -> timedelta | None:
+    # The verdict has no endpoints, and a Calendar span alone proves no
+    # reachability. Reuse only when the recorded drive agrees with the exact
+    # owned, route-only home→lodging outbound at the current check-in.
+    recorded = verdicts.get(trip.key)
+    if (
+        recorded is not None
+        and recorded.verdict == VERDICT_DRIVE
+        and recorded.expires == trip.expires
+        and recorded.drive_seconds is not None
+        and recorded.drive_seconds > 0
+    ):
+        span = admission.planned_span(trip.key, KIND_OUTBOUND, home, trip.address, trip.check_in)
+        if (
+            span is not None
+            and span.total_seconds() == recorded.drive_seconds
+            and effective_verdict(trip, span, verdicts) == VERDICT_DRIVE
+        ):
+            return span
+    return None
+
+
+def classification_drives(
+    trips: list[DriveTrip],
+    *,
+    home: str,
+    route: RouteFn,
+    route_cache: Mapping[tuple[str, str], timedelta | None],
+    verdicts: dict[str, TripVerdict],
+    admission: RouteAdmission | None,
+    contexts: dict[str, TripContext],
+) -> dict[DriveTrip, timedelta | None]:
+    """Resolve one home→lodging input per trip for the whole sweep.
+
+    Admission is offered only when current meeting inputs cannot add local
+    drives. The independent attendance commutes may still change the first
+    stop. If any trip needs a fresh estimate, resolve that pair before using
+    any saved span for it, regardless of trip order. A cached failure is
+    evidence too, not a cache miss.
+    """
+    spans: dict[DriveTrip, timedelta] = {}
+    live: dict[str, timedelta | None] = {}
+    for trip in trips:
+        pair = (home, trip.address)
+        ctx = contexts.get(trip.key, TripContext())
+        if pair in route_cache:
+            live[trip.address] = route_cache[pair]
+        elif trip.address not in live:
+            span = (
+                _classification_span(trip, home, verdicts, admission)
+                if admission is not None
+                and ctx.first_out is None
+                and _outbound_anchor(trip, ctx) == trip.check_in
+                else None
+            )
+            if span is None:
+                live[trip.address] = route(*pair)
+            else:
+                spans[trip] = span
+    return {trip: live[trip.address] if trip.address in live else spans[trip] for trip in trips}
+
+
+def _classification_drive(
+    trip: DriveTrip,
+    home: str,
+    route: RouteFn,
+    classification: Mapping[DriveTrip, timedelta | None] | None,
+) -> timedelta | None:
+    if classification is not None and trip in classification:
+        return classification[trip]
+    return route(home, trip.address)
+
+
 def driving_trips(
     trips: list[DriveTrip],
     *,
     route: RouteFn,
     home_address: str | None,
     verdicts: dict[str, TripVerdict],
+    classification: Mapping[DriveTrip, timedelta | None] | None = None,
 ) -> list[DriveTrip]:
     """The trips the operator is known to DRIVE to.
 
@@ -375,7 +454,7 @@ def driving_trips(
         return []
     driving: list[DriveTrip] = []
     for trip in trips:
-        drive = route(home_address, trip.address)
+        drive = _classification_drive(trip, home_address, route, classification)
         if drive is None:
             continue
         if effective_verdict(trip, drive, verdicts) == VERDICT_DRIVE:
@@ -663,6 +742,7 @@ def lodging_desired_blocks(
     contexts: dict[str, TripContext] | None = None,
     now: datetime,
     admission: RouteAdmission | None = None,
+    classification: Mapping[DriveTrip, timedelta | None] | None = None,
 ) -> tuple[list[DesiredBlock], list[str], list[TripPlan], list[HeldLeg]]:
     """Plan the getting-there legs for each flight-less trip.
 
@@ -759,9 +839,10 @@ def lodging_desired_blocks(
         return blocks, skipped, plans, held
 
     for trip in trips:
-        # The classification route is also evidence for driving_trips, even
-        # when its actual outer leg goes directly to a venue instead.
-        outbound_drive = route(home_address, trip.address)
+        # Use the same classification as the meeting side, even when the
+        # actual outer leg goes directly to a venue instead.
+        ctx = contexts.get(trip.key, TripContext())
+        outbound_drive = _classification_drive(trip, home_address, route, classification)
         if outbound_drive is None:
             hold_trip(trip, f"lodging {trip.key}: home→lodging route failed")
             continue
@@ -777,8 +858,6 @@ def lodging_desired_blocks(
         trip_blocks: list[DesiredBlock] = []
         subsumed: list[tuple[str, str]] = []
         if effective == VERDICT_DRIVE:
-            ctx = contexts.get(trip.key, TripContext())
-
             # Outbound. When the trip's first local drive LEAVES the lodging,
             # going through the hotel means arriving exactly as that drive
             # departs — a stop made only to leave it. Drive to the venue
