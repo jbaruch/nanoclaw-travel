@@ -1214,10 +1214,20 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
         assert drive.baseline_seconds == 660
 
 
-@pytest.mark.parametrize("exact_alias", [True, False])
-def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_alias):
+@pytest.mark.parametrize(
+    ("exact_alias", "change"),
+    [
+        (True, None),
+        (False, None),
+        (True, "address"),
+        (True, "check-in day"),
+        (True, "missing verdict and Maps error"),
+    ],
+)
+def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_alias, change):
     import conference_attendance
     from conference_attendance import Attendance, AttendanceDay
+    from drive_decision import load_verdicts
 
     real_meetings = reconcile_sweep.meeting_desired_blocks
     real_build = reconcile_sweep.build_plan
@@ -1225,8 +1235,11 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
     monkeypatch.setattr(trip_origin, "home_airports", lambda: frozenset())
     monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meetings)
     monkeypatch.setattr(reconcile_sweep, "build_plan", real_build)
+    monkeypatch.setattr(reconcile_sweep, "load_verdicts", load_verdicts)
+    monkeypatch.setattr(reconcile_sweep._EVVehicles, "vehicle", lambda *_: None)
 
     home, hotel, room = "12 Example St", "Hotel address", "Conference room"
+    lodging_only = change in ("address", "check-in day")
     row = Attendance(
         id="conference",
         starts_on="2026-09-12",
@@ -1237,7 +1250,9 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         venue_location=hotel,
         days=(AttendanceDay("2026-09-12", "14:00", "20:00", "owner", None),),
     )
-    monkeypatch.setattr(conference_attendance, "load_attendances", lambda: (row,))
+    monkeypatch.setattr(
+        conference_attendance, "load_attendances", lambda: () if lodging_only else (row,)
+    )
     schedule = [
         {"type": "Trip", "summary": "Conference", "start": "2026-09-12", "end": "2026-09-13"},
         {
@@ -1261,23 +1276,37 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
         "start": {"dateTime": "2026-09-12T16:00:00Z"},
         "end": {"dateTime": "2026-09-12T17:00:00Z"},
     }
-    monkeypatch.setattr(_EmptyFetcher, "fetch_window", lambda self, **_: [event])
-    owned, plans, calls = [], [], []
-    monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
     monkeypatch.setattr(
-        reconcile_sweep, "finish_sweep", lambda plan, *_, **_kw: plans.append(plan) or {"data": {}}
+        _EmptyFetcher, "fetch_window", lambda self, **_: [] if lodging_only else [event]
     )
+    owned, plans, calls = [], [], []
+    skipped = []
+    monkeypatch.setattr(_EmptyCalendar, "find_events", lambda self, _: {"items": owned})
+
+    def finish(plan, diagnostics, *_, **_kw):
+        plans.append(plan)
+        skipped[:] = diagnostics
+        return {"data": {}}
+
+    monkeypatch.setattr(reconcile_sweep, "finish_sweep", finish)
     monkeypatch.setattr(
         maps_client.MapsClient,
         "from_env",
         classmethod(lambda cls, **_: maps_client.MapsClient("offline")),
     )
 
+    fail_outbound = False
+    fresh_outbound = None
+
     def google_response(url, timeout):
         query = parse_qs(urlsplit(url).query)
         pair = (query["origins"][0], query["destinations"][0])
         calls.append(pair)
+        if fail_outbound and pair == (home, hotel):
+            return {"status": "UNKNOWN_ERROR"}
         seconds, meters = {(hotel, hotel): (0, 0), (hotel, room): (30, 150)}.get(pair, (1800, 1000))
+        if pair == fresh_outbound:
+            seconds = 2400
         element = {
             "status": "OK",
             "duration": {"value": seconds},
@@ -1299,14 +1328,34 @@ def test_warm_sweep_routes_only_needed_evidence(monkeypatch, tmp_path, exact_ali
             return super().now(tz) + timedelta(minutes=30)
 
     monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
+    expected = [] if exact_alias else [(hotel, room)]
+    if change == "address":
+        schedule[1]["location"] = "Moved hotel address"
+        schedule[2]["location"] = "Moved hotel address"
+        expected = [(home, "Moved hotel address"), ("Moved hotel address", home)]
+    elif change == "check-in day":
+        schedule[1]["start"] = "2026-09-13T10:00:00Z"
+        expected = [(home, hotel)]
+    elif change == "missing verdict and Maps error":
+        monkeypatch.setattr(reconcile_sweep, "load_verdicts", lambda _: {})
+        fail_outbound = True
+        expected = [(home, hotel)]
+    if lodging_only:
+        fresh_outbound = expected[0]
+
     calls.clear()
     warm = reconcile_sweep._run_sweep()
-    assert plans[-1].is_noop
-    expected = [(home, hotel)]  # drive-or-fly verdict still needs evidence
-    if not exact_alias:
-        expected.append((hotel, room))  # a room without an alias still needs proximity evidence
     assert calls == expected
     assert warm["data"]["distance_matrix_attempts"] == len(expected)
+    if lodging_only:
+        outbound = next(u.desired for u in plans[-1].updates if u.event_id == "lodging_outbound")
+        assert (outbound.origin, outbound.destination) == fresh_outbound
+        assert outbound.baseline_seconds == 2400
+        assert not plans[-1].deletes
+    else:
+        assert plans[-1].is_noop
+    if fail_outbound:
+        assert any("home→lodging route failed" in line for line in skipped)
 
 
 # --- talk-prep Prep window seam (#381) ---------------------------------------

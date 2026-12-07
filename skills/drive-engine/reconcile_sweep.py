@@ -2003,6 +2003,7 @@ def _run_sweep() -> dict:
             route=route,
             home_address=home,
             verdicts=sweep_verdicts,
+            admission=admission,
         )
 
         def unreachable(meeting: MeetingClass, origin: str) -> bool:
