@@ -74,7 +74,7 @@ from connection_risk import (  # noqa: E402
 # The co-shipped bundle path must be inserted before this import.
 from host_send import REPLY_TIMEOUT_SECONDS, SendError, send_message  # noqa: E402
 from itinerary import CANCELLED, DIVERTED, Transport, parse_time  # noqa: E402
-from maps_client import MapsClient, MapsError, is_quota_limited  # noqa: E402
+from maps_client import MapsClient, MapsError, MapsProvider, is_quota_limited  # noqa: E402
 from notices import compose  # noqa: E402
 from notification_delivery import PHASE_BY_REASON, DeliveryStore, notification_store  # noqa: E402
 from operator_tz import READER_TIMEOUT_SECONDS, OperatorTz, read_operator_tz  # noqa: E402
@@ -1570,12 +1570,37 @@ def _maybe_query_travel_time(
             ]
         ).encode()
     ).hexdigest()
+    quota_deadlines: dict[MapsProvider, str] = {}
+    hold_deadline = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
+    # Without an estimate, use the existing refresh lead to reopen routing
+    # before the latest possible leave-by. A single-provider cooldown can
+    # still be honored if another provider is available to try.
+    full_hold_deadline = min(hold_deadline, latest_leave_by - _LEAVE_BY_REFRESH_LEAD)
     if prior_recheck and prior_recheck.get("signature") == signature:
+        raw_quotas = prior_recheck.get("provider_quota")
+        if isinstance(raw_quotas, dict):
+            providers: tuple[MapsProvider, ...] = ("google", "tomtom")
+            for provider in providers:
+                raw_expiry = raw_quotas.get(provider)
+                if not isinstance(raw_expiry, str):
+                    continue
+                expiry = _parse_iso8601(raw_expiry)
+                if expiry is not None and now_utc < expiry <= hold_deadline:
+                    quota_deadlines[provider] = raw_expiry
+        if len(quota_deadlines) == 2:
+            if now_utc < full_hold_deadline:
+                return None, {"signature": signature, "provider_quota": quota_deadlines}
+            # Probe the provider whose cooldown ends first.
+            earliest = min(
+                quota_deadlines,
+                key=lambda provider: _parse_iso8601(quota_deadlines[provider]) or hold_deadline,
+            )
+            del quota_deadlines[earliest]
         kind = prior_recheck.get("kind")
         raw_deadline = prior_recheck.get("not_before")
         not_before = _parse_iso8601(raw_deadline) if isinstance(raw_deadline, str) else None
         if not_before is not None and now_utc < not_before:
-            if kind == "quota_hold" and not_before <= min(now_utc + _MAPS_QUOTA_HOLD, departure):
+            if kind == "quota_hold" and not_before <= full_hold_deadline:
                 return None, prior_recheck
             if (
                 kind is None
@@ -1583,8 +1608,15 @@ def _maybe_query_travel_time(
                 and not_before <= now_utc + _EARLY_MAPS_RECHECK
             ):
                 return None, prior_recheck
+    skip_provider = next(iter(quota_deadlines), None)
+    recheck: dict = {"signature": signature}
     try:
-        result = maps.travel_time(origin=origin, destination=destination)
+        if skip_provider is None:
+            result = maps.travel_time(origin=origin, destination=destination)
+        else:
+            result = maps.travel_time(
+                origin=origin, destination=destination, skip_provider=skip_provider
+            )
     except (MapsError, urllib.error.URLError) as maps_err:
         label = "error for flight" if isinstance(maps_err, MapsError) else "transport error"
         print(
@@ -1592,21 +1624,38 @@ def _maybe_query_travel_time(
             file=sys.stderr,
         )
         if is_quota_limited(maps_err):
-            not_before = min(now_utc + _MAPS_QUOTA_HOLD, departure)
-            return None, {
-                "signature": signature,
-                "not_before": not_before.isoformat(),
-                "kind": "quota_hold",
-            }
+            if skip_provider is None:
+                if full_hold_deadline <= now_utc:
+                    return None, None
+                return None, {
+                    "signature": signature,
+                    "not_before": full_hold_deadline.isoformat(),
+                    "kind": "quota_hold",
+                }
+            other: MapsProvider = "tomtom" if skip_provider == "google" else "google"
+            if hold_deadline > now_utc:
+                quota_deadlines[other] = hold_deadline.isoformat()
+        elif (
+            isinstance(maps_err, MapsError)
+            and maps_err.quota_provider is not None
+            and hold_deadline > now_utc
+        ):
+            quota_deadlines[maps_err.quota_provider] = hold_deadline.isoformat()
+        if quota_deadlines:
+            recheck["provider_quota"] = quota_deadlines
+            return None, recheck
         return None, None
     seconds = result.in_traffic_seconds or result.duration_seconds
+    if quota_deadlines:
+        recheck["provider_quota"] = quota_deadlines
     if not early_recheck_allowed or seconds is None:
-        return seconds, None
+        return seconds, recheck if quota_deadlines else None
     leave_by = latest_leave_by - timedelta(seconds=seconds)
     not_before = min(now_utc + _EARLY_MAPS_RECHECK, leave_by - _LEAVE_BY_REFRESH_LEAD)
     if not_before <= now_utc:
-        return seconds, None
-    return seconds, {"signature": signature, "not_before": not_before.isoformat()}
+        return seconds, recheck if quota_deadlines else None
+    recheck["not_before"] = not_before.isoformat()
+    return seconds, recheck
 
 
 def _trim_to_snapshot(raw_flight: dict) -> dict:

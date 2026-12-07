@@ -52,6 +52,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from typing import Literal
 
 _GOOGLE_ENDPOINT = "https://maps.googleapis.com/maps/api/distancematrix/json"
 # A `"lat,lon"` place, routed without geocoding.
@@ -67,6 +68,9 @@ _NO_ROUTE_STATUSES = frozenset(
 )
 
 
+MapsProvider = Literal["google", "tomtom"]
+
+
 class MapsError(Exception):
     """A provider failure, optionally definitive for the requested pair."""
 
@@ -77,11 +81,13 @@ class MapsError(Exception):
         *,
         definitive_no_route: bool | None = None,
         quota_limited: bool = False,
+        quota_provider: MapsProvider | None = None,
     ):
         super().__init__(f"{status}: {message}")
         self.status = status
         self.message = message
         self.quota_limited = quota_limited or status == "OVER_QUERY_LIMIT"
+        self.quota_provider: MapsProvider | None = quota_provider
         self.definitive_no_route = (
             status in _NO_ROUTE_STATUSES if definitive_no_route is None else definitive_no_route
         )
@@ -327,14 +333,17 @@ class MapsClient:
             tomtom = TomTomClient.from_env(env_var=tomtom_env_var, timeout=timeout)
         return cls(api_key, timeout=timeout, tomtom=tomtom)
 
-    def travel_time(self, origin: str, destination: str) -> TravelTime:
+    def travel_time(
+        self, origin: str, destination: str, *, skip_provider: MapsProvider | None = None
+    ) -> TravelTime:
         """Return travel time for one origin→destination pair.
 
         Tries Google first; on any Google `MapsError` or transport
         failure, falls back to TomTom when a backup is configured. Per
         `coding-policy: error-handling` "Graceful Fallback": when both
         providers fail, raises `MapsError("ALL_PROVIDERS_FAILED", ...)`
-        naming what each provider reported.
+        naming what each provider reported. A caller tracking a provider
+        cooldown can request only the other provider.
 
         Raises:
             ValueError: if either argument is empty
@@ -344,14 +353,24 @@ class MapsClient:
         if not origin or not destination:
             raise ValueError("travel_time: origin and destination are required")
 
+        if skip_provider == "google":
+            if self._tomtom is None:
+                raise MapsError("NO_BACKUP", "TomTom backup is not configured")
+            return self._tomtom.travel_time(origin, destination)
+
         try:
             return self._google_travel_time(origin, destination)
         except (MapsError, urllib.error.URLError) as google_err:
-            if self._tomtom is None:
+            if self._tomtom is None or skip_provider == "tomtom":
                 raise
             try:
                 return self._tomtom.travel_time(origin, destination)
             except (MapsError, urllib.error.URLError) as tomtom_err:
+                google_quota = is_quota_limited(google_err)
+                tomtom_quota = is_quota_limited(tomtom_err)
+                quota_provider: MapsProvider | None = None
+                if google_quota != tomtom_quota:
+                    quota_provider = "google" if google_quota else "tomtom"
                 raise MapsError(
                     "ALL_PROVIDERS_FAILED",
                     f"Google failed ({google_err}); TomTom backup failed ({tomtom_err})",
@@ -359,7 +378,8 @@ class MapsClient:
                         isinstance(err, MapsError) and err.definitive_no_route
                         for err in (google_err, tomtom_err)
                     ),
-                    quota_limited=is_quota_limited(google_err) or is_quota_limited(tomtom_err),
+                    quota_limited=google_quota and tomtom_quota,
+                    quota_provider=quota_provider,
                 ) from tomtom_err
 
     def _google_travel_time(self, origin: str, destination: str) -> TravelTime:

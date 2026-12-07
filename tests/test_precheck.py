@@ -3513,7 +3513,9 @@ def test_quota_hold_survives_between_polls_and_retries_at_expiry(
         else precheck.MapsError("OVER_QUERY_LIMIT", "synthetic quota failure")
     )
     if backup is not None:
-        backup.travel_time.side_effect = urllib.error.URLError("synthetic fallback failure")
+        backup.travel_time.side_effect = urllib.error.HTTPError(
+            "https://example.invalid", 429, "limited", Message(), None
+        )
     google = MagicMock(side_effect=[quota_error, estimate])
     monkeypatch.setattr(maps, "_google_travel_time", google)
     monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
@@ -3531,6 +3533,8 @@ def test_quota_hold_survives_between_polls_and_retries_at_expiry(
         assert poll(2) == []
         assert must(read_flight_state(12345))["traffic_recheck"] == hold
         google.assert_called_once()
+        if backup is not None:
+            backup.travel_time.assert_called_once()
         assert poll(30) == []
         assert google.call_count == 2
         assert byair.get_flight.call_count == 3
@@ -3538,6 +3542,150 @@ def test_quota_hold_survives_between_polls_and_retries_at_expiry(
             "signature",
             "not_before",
         }
+
+
+@pytest.mark.parametrize(("first_minute", "drive_minutes"), [(13, 30), (41, 2)])
+def test_transient_quota_allows_first_leave_notice_without_gps(
+    state_root: Path, monkeypatch, first_minute: int, drive_minutes: int
+):
+    first = datetime(2026, 5, 18, 16, first_minute, tzinfo=UTC)
+    _seed_leave_by_flight(last_polled_at=(first - timedelta(minutes=10)).isoformat())
+    estimate = _FixedTravelMaps(drive_minutes * 60).travel_time(origin="", destination="")
+    maps = precheck.MapsClient("fixture")
+    google = MagicMock(
+        side_effect=[
+            urllib.error.HTTPError("https://example.invalid", 429, "limited", Message(), None),
+            estimate,
+        ]
+    )
+    monkeypatch.setattr(maps, "_google_travel_time", google)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    with patch("precheck.ByAirClient.from_env") as client:
+        byair = client.return_value
+        byair.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+
+        assert not any(
+            item["event"]["reason"] == "time_to_leave"
+            for item in precheck._run_cycle(now_utc=first)
+        )
+        state = must(read_flight_state(12345))
+        leave_by = first + timedelta(minutes=2)
+        if first_minute == 13:
+            assert state["traffic_recheck"]["not_before"] == leave_by.isoformat()
+        else:
+            assert "traffic_recheck" not in state
+        (notice,) = [
+            item["event"]
+            for item in precheck._run_cycle(now_utc=leave_by)
+            if item["event"]["reason"] == "time_to_leave"
+        ]
+        assert notice["leave_by"] == leave_by.isoformat()
+        assert notice["missed"] is False
+        byair.get_airport.assert_not_called()
+        assert google.call_count == 2
+
+
+@pytest.mark.parametrize("limited", ["google", "tomtom"])
+@pytest.mark.parametrize(("first_minute", "drive_minutes"), [(13, 30), (41, 2)])
+def test_mixed_failure_retries_only_the_alternate_in_time_to_leave(
+    state_root, monkeypatch, limited, first_minute, drive_minutes
+):
+    first = datetime(2026, 5, 18, 16, first_minute, tzinfo=UTC)
+    _seed_leave_by_flight(last_polled_at=(first - timedelta(minutes=10)).isoformat())
+    estimate = _FixedTravelMaps(drive_minutes * 60).travel_time(origin="", destination="")
+    backup = MagicMock()
+    maps = precheck.MapsClient("fixture", tomtom=backup)
+    google = MagicMock()
+    quota = urllib.error.HTTPError("https://example.invalid", 429, "limited", Message(), None)
+    transient = urllib.error.URLError("synthetic timeout")
+    held, alternate = (
+        (google, backup.travel_time) if limited == "google" else (backup.travel_time, google)
+    )
+    held.side_effect = [quota]
+    alternate.side_effect = [transient, estimate]
+    monkeypatch.setattr(maps, "_google_travel_time", google)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+
+        def notices(now):
+            return [
+                item["event"]
+                for item in precheck._run_cycle(now_utc=now)
+                if item["event"]["reason"] == "time_to_leave"
+            ]
+
+        assert notices(first) == []
+        recheck = must(read_flight_state(12345))["traffic_recheck"]
+        deadline = min(first + timedelta(minutes=30), datetime(2026, 5, 18, 16, 45, tzinfo=UTC))
+        assert recheck["provider_quota"] == {limited: deadline.isoformat()}
+        assert "kind" not in recheck
+        leave_by = first + timedelta(minutes=2)
+        (notice,) = notices(leave_by)
+        assert notice["leave_by"] == leave_by.isoformat()
+        assert notice["missed"] is False
+        held.assert_called_once()
+        assert alternate.call_count == 2
+
+
+@pytest.mark.parametrize("decision_window", [False, True])
+def test_staggered_provider_quota_retries_each_when_eligible(monkeypatch, decision_window):
+    hour, minute = (16, 11) if decision_window else (13, 0)
+    now = datetime(2026, 5, 18, hour, minute, tzinfo=UTC)
+    estimate = _FixedTravelMaps(30 * 60).travel_time(origin="", destination="")
+    google = MagicMock(
+        side_effect=[
+            precheck.MapsError("OVER_QUERY_LIMIT", "synthetic quota"),
+            estimate,
+            urllib.error.URLError("synthetic timeout"),
+        ]
+    )
+    backup = MagicMock()
+    backup.travel_time.side_effect = [
+        urllib.error.URLError("synthetic timeout"),
+        urllib.error.HTTPError("https://example.invalid", 429, "limited", Message(), None),
+        estimate,
+    ]
+    maps = precheck.MapsClient("fixture", tomtom=backup)
+    monkeypatch.setattr(maps, "_google_travel_time", google)
+    prior = None
+
+    def query(minutes):
+        nonlocal prior
+        seconds, prior = precheck._maybe_query_travel_time(
+            maps=maps,
+            resolve_origin=lambda: "Origin",
+            raw_flight=_bna_flight(),
+            scheduled_dep_time="2026-05-18T17:00:00+00:00",
+            departure=datetime(2026, 5, 18, 17, 0, tzinfo=UTC),
+            at_airport=False,
+            prev_polled_at=None,
+            early_recheck_allowed=False,
+            now_utc=now + timedelta(minutes=minutes),
+            prior_recheck=prior,
+        )
+        return seconds
+
+    assert query(0) is None  # Google quota, TomTom timeout
+    assert query(2) is None  # TomTom now reports quota
+    if decision_window:
+        assert query(4) == 30 * 60  # 16:15 opens the decision window
+        assert google.call_count == 2
+        assert backup.travel_time.call_count == 2
+        assert must(prior)["provider_quota"] == {
+            "tomtom": (now + timedelta(minutes=32)).isoformat()
+        }
+        return
+    assert query(4) is None  # neither provider is called
+    assert google.call_count == 1
+    assert backup.travel_time.call_count == 2
+    assert query(30) == 30 * 60  # only Google has expired
+    assert google.call_count == 2
+    assert backup.travel_time.call_count == 2
+    assert query(32) == 30 * 60  # normal Google-first routing resumes
+    assert google.call_count == 3
+    assert backup.travel_time.call_count == 3
+    assert prior is None
 
 
 @pytest.mark.parametrize(
