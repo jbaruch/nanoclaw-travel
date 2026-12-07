@@ -4,7 +4,7 @@ Documents the on-disk state files the flight-assist plugin reads and writes. Per
 
 ## Owner Skill
 
-`flight-assist` (this plugin) is the sole owner. Only this skill migrates `schema_version`. Reader skills (other plugins, agent-side composition, sync-tripit) call the snapshot reader API — `read_active_flights_snapshot` / `read_flight_state_snapshot` — which treats ANY `schema_version` other than the current `STATE_SCHEMA_VERSION` as "no usable prior state" and returns without rewriting the file: below, the owner hasn't migrated the file yet; above, the reading plugin is lagging behind the owner mid-rollout and degrades safely instead of wedging. Owner-side reads stay strict — a `schema_version` above the current raises `StateError` from the owner path only (the owner must never run behind its own state files). See Migration Policy below.
+`flight-assist` (this plugin) is the sole owner. Only this skill migrates `schema_version`. Co-shipped Python readers call the snapshot reader API — `read_active_flights_snapshot` / `read_flight_state_snapshot` — which treats ANY `schema_version` other than the current `STATE_SCHEMA_VERSION` as "no usable prior state" and returns without rewriting the file: below, the owner hasn't migrated the file yet; above, the reading plugin is lagging behind the owner mid-rollout and degrades safely instead of wedging. Owner-side reads stay strict — a `schema_version` above the current raises `StateError` from the owner path (the owner must never run behind its own state files). The separately deployed Host airport reader follows the read-only contract below. See Migration Policy for the Python APIs.
 
 ## State Directory
 
@@ -307,25 +307,42 @@ Each entry's fields:
 
 ## Read-only airport parking input
 
-Contract: flight-assist-airport-parking-read-v1
+Contract: flight-assist-airport-parking-read-v2
 
 The private NanoClaw Host airport parking producer may read these files in the
 current verified owner's flight-assist state, only after the matching Host
 authority and protected airport enrollment allow it. Flight Assist remains the
 sole writer.
 
-- Read `active-flights.json` schema 9 and only the schema-9
-  `flight-<flight_id>.json` records named by its index. Require unique positive
-  integer IDs, matching embedded flight IDs, and owner flight records for
-  correlation. Other records do not count as owner flights.
+- Accept only integer schemas 9 and 10 for `active-flights.json` and each
+  indexed `flight-<flight_id>.json`, independently. The index and records may
+  have different supported versions, including within the same trip. Require
+  unique positive integer index IDs and matching embedded flight IDs. Only
+  indexed records with `ownership: "mine"` count as owner flights.
+- Both versions use the same in-memory parking projection. Use trip and airport
+  IDs, scheduled departure and arrival, poll time, and the needed
+  `last_snapshot` fields (airport codes, departure airport name, operational
+  departure and arrival times, and computed status). Use scheduled times when
+  operational times are absent. Ignore `traffic_recheck` in both versions,
+  including v10 provider quota and recovery metadata, as well as calendar
+  state and notice markers.
 - Read only the home-address field of co-shipped `config.json` schema 9. It is
   private routing input, not notice content or approval.
 - Read bounded consistent regular files from the verified state directory. A
-  missing, malformed, unreadable, or unsupported snapshot is incomplete, not an
-  empty trip. Do not migrate, repair, or write any of these files.
+  missing, malformed, unreadable, inconsistent, or unsupported input is
+  incomplete, not an empty trip. Hold parking processing on incomplete input.
+  Do not migrate, repair, or write any of these files.
 
 This read supplies trip timing and identity evidence only. It does not enroll a
 vehicle, grant a provider call, authorize any notice, or enable the producer.
+
+Version 0.3.40 publishes the v2 read contract only. Flight Assist still writes
+schema 9. Install this contract and deploy and verify the Host dual reader
+against its v2 marker before enabling any schema-10 writer, including owner
+reads that migrate files on disk. The previous v1 marker does not establish
+schema-10 compatibility. Files migrate independently, so keep dual acceptance
+until no schema-9 index or flight records remain. Config stays at schema 9
+throughout.
 
 ## Atomic Writes
 
@@ -342,7 +359,7 @@ Today `STATE_SCHEMA_VERSION` and `CONFIG_SCHEMA_VERSION` are both `9` and evolve
 - Lower than current → run the owner-side migration in `_migrate`, rewrite at the current version, return the upgraded payload
 - Missing, wrong type (non-int, including `bool`) → `StateError` with actionable repair message
 
-Non-owner readers (sync-tripit, future cross-plugin composition) call the dedicated snapshot entry points: `read_active_flights_snapshot()` and `read_flight_state_snapshot(flight_id)`. These mirror the owner-side functions' return shapes but treat ANY `schema_version` other than `STATE_SCHEMA_VERSION` as "no usable prior state" (return `[]` / `None`) without invoking `_migrate` — lower means the owner hasn't migrated the file yet; higher means the reading plugin is lagging behind the owner mid-rollout and degrades safely instead of wedging until upgraded (per `coding-policy: stateful-artifacts`, Cross-Pipeline Schema Bumps). Corrupt JSON, a missing/non-int `schema_version`, or a missing required field at the current schema still raises `StateError` from the snapshot path. Only the owner skill (`flight-assist`, this plugin, via `state.py:_migrate`) migrates.
+Co-shipped Python readers (such as sync-tripit) call the dedicated snapshot entry points: `read_active_flights_snapshot()` and `read_flight_state_snapshot(flight_id)`. These mirror the owner-side functions' return shapes but treat ANY `schema_version` other than `STATE_SCHEMA_VERSION` as "no usable prior state" (return `[]` / `None`) without invoking `_migrate` — lower means the owner hasn't migrated the file yet; higher means the reading plugin is lagging behind the owner mid-rollout and degrades safely instead of wedging until upgraded (per `coding-policy: stateful-artifacts`, Cross-Pipeline Schema Bumps). Corrupt JSON, a missing/non-int `schema_version`, or a missing required field at the current schema still raises `StateError` from the snapshot path. Only the owner skill (`flight-assist`, this plugin, via `state.py:_migrate`) migrates.
 
 Migrations chain: `state.py:_migrate` steps a record through every intermediate version in one call (a v1 record runs v1→v2→v3 before returning), so an old file lands at the current version on its first owner-side read.
 

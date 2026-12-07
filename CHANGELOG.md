@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.40 — 2026-12-07
+
+- Publish the read-only Host airport-parking contract for mixed schema-9 and schema-10 flight state. Config stays at schema 9, and this release does not change the writer or runtime.
+
 ## 0.3.39 — 2026-12-07
 
 - Avoid redundant Distance Matrix calls on unchanged Drive Engine sweeps by reusing route and lodging estimates during planning (#428).
