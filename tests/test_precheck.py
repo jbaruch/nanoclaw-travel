@@ -14,6 +14,7 @@ import subprocess
 import sys
 import urllib.error
 from datetime import UTC, datetime, timedelta
+from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -3507,7 +3508,7 @@ def test_quota_hold_survives_between_polls_and_retries_at_expiry(
     backup = MagicMock() if failure == "fallback" else None
     maps = precheck.MapsClient("fixture", tomtom=backup)
     quota_error = (
-        urllib.error.HTTPError("https://example.invalid", 429, "limited", {}, None)
+        urllib.error.HTTPError("https://example.invalid", 429, "limited", Message(), None)
         if failure == "http"
         else precheck.MapsError("OVER_QUERY_LIMIT", "synthetic quota failure")
     )
@@ -3553,26 +3554,29 @@ def test_changed_route_bypasses_quota_hold_and_other_failures_do_not_hold(failur
     estimate = _FixedTravelMaps(30 * 60).travel_time(origin="", destination="")
     maps.travel_time.side_effect = [failure, estimate]
     origin = "First origin"
-    kwargs = dict(
-        maps=maps,
-        resolve_origin=lambda: origin,
-        raw_flight=_bna_flight(),
-        scheduled_dep_time="2026-05-18T17:00:00+00:00",
-        departure=now + timedelta(hours=4),
-        at_airport=False,
-        prev_polled_at=None,
-        early_recheck_allowed=True,
-    )
-    seconds, hold = precheck._maybe_query_travel_time(**kwargs, now_utc=now, prior_recheck=None)
+
+    def query(at: datetime, prior: dict | None):
+        return precheck._maybe_query_travel_time(
+            maps=maps,
+            resolve_origin=lambda: origin,
+            raw_flight=_bna_flight(),
+            scheduled_dep_time="2026-05-18T17:00:00+00:00",
+            departure=now + timedelta(hours=4),
+            at_airport=False,
+            prev_polled_at=None,
+            early_recheck_allowed=True,
+            now_utc=at,
+            prior_recheck=prior,
+        )
+
+    seconds, hold = query(now, None)
     assert seconds is None
     assert (hold is not None) == expect_hold
     if expect_hold:
         origin = "Changed origin"
-    seconds, gate = precheck._maybe_query_travel_time(
-        **kwargs, now_utc=now + timedelta(minutes=2), prior_recheck=hold
-    )
+    seconds, gate = query(now + timedelta(minutes=2), hold)
     assert seconds == 30 * 60
     assert gate is not None and "kind" not in gate
     maps.travel_time.side_effect = ValueError("unexpected bug")
     with pytest.raises(ValueError, match="unexpected bug"):
-        precheck._maybe_query_travel_time(**kwargs, now_utc=now, prior_recheck=None)
+        query(now, None)
