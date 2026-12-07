@@ -3523,12 +3523,13 @@ def test_quota_cooldown_allows_one_recovery_probe_per_due_poll(
             ]
         ).encode()
     ).hexdigest()
+    state["schema_version"] = 9
     state["traffic_recheck"] = {
         "signature": signature,
         "kind": "quota_hold",
         "not_before": (first + timedelta(minutes=20)).isoformat(),
     }
-    write_flight_state(state)
+    (state_root / "flight-12345.json").write_text(json.dumps(state), encoding="utf-8")
     estimate = _FixedTravelMaps(150 * 60).travel_time(origin="", destination="")
     backup = MagicMock() if failure == "fallback" else None
     maps = precheck.MapsClient("fixture", tomtom=backup)
@@ -3561,6 +3562,7 @@ def test_quota_cooldown_allows_one_recovery_probe_per_due_poll(
         assert provider_order() == initial_order
         hold = must(read_flight_state(12345))["traffic_recheck"]
         assert hold["signature"] == signature
+        assert "kind" not in hold
         assert hold["provider_quota"] == dict.fromkeys(initial_order, "2026-05-18T14:41:00+00:00")
         assert poll(1) == []
         assert must(read_flight_state(12345))["traffic_recheck"] == hold
@@ -3711,6 +3713,50 @@ def test_mixed_failure_retries_only_the_alternate_in_time_to_leave(
         assert notice["missed"] is False
         held.assert_called_once()
         assert alternate.call_count == 2
+
+
+@pytest.mark.parametrize("failure", ["status", "http", "timeout"])
+def test_successful_tomtom_fallback_keeps_google_quota_evidence(state_root, monkeypatch, failure):
+    first = datetime(2026, 5, 18, 16, 13, tzinfo=UTC)
+    _seed_leave_by_flight(last_polled_at="2026-05-18T16:03:00Z")
+    estimates = [
+        _FixedTravelMaps(minutes * 60).travel_time(origin="", destination="")
+        for minutes in (15, 30)
+    ]
+    backup = MagicMock()
+    backup.travel_time.side_effect = estimates
+    maps = precheck.MapsClient("fixture", tomtom=backup)
+    google_error = {
+        "status": precheck.MapsError("OVER_QUERY_LIMIT", "synthetic quota"),
+        "http": urllib.error.HTTPError("https://example.invalid", 429, "limited", Message(), None),
+        "timeout": urllib.error.URLError("synthetic timeout"),
+    }[failure]
+    google = MagicMock(side_effect=google_error)
+    monkeypatch.setattr(maps, "_google_travel_time", google)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+
+        def notices(now):
+            return [
+                item["event"]
+                for item in precheck._run_cycle(now_utc=now)
+                if item["event"]["reason"] == "time_to_leave"
+            ]
+
+        assert notices(first) == []
+        recheck = must(read_flight_state(12345)).get("traffic_recheck", {})
+        if failure == "timeout":
+            assert "provider_quota" not in recheck
+        else:
+            assert recheck["provider_quota"] == {"google": "2026-05-18T16:43:00+00:00"}
+
+        leave_by = first + timedelta(minutes=2)
+        (notice,) = notices(leave_by)
+        assert notice["leave_by"] == leave_by.isoformat()
+        assert notice["missed"] is False
+        assert backup.travel_time.call_count == 2
+        assert google.call_count == (2 if failure == "timeout" else 1)
 
 
 def test_staggered_provider_quota_probes_earlier_expiry_then_alternates(monkeypatch):

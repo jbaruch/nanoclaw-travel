@@ -19,6 +19,7 @@ from helpers import must
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "skills" / "flight-assist"))
 
+import state as flight_state_module  # noqa: E402
 from state import (  # noqa: E402
     ACTIVE_FLIGHTS_FILE,
     CONFIG_FILE,
@@ -525,7 +526,9 @@ def test_missing_schema_version_raises_state_error(state_root: Path):
 
 def test_future_schema_version_raises_state_error(state_root: Path):
     state_root.mkdir(parents=True)
-    (state_root / CONFIG_FILE).write_text(json.dumps({"schema_version": STATE_SCHEMA_VERSION + 99}))
+    (state_root / CONFIG_FILE).write_text(
+        json.dumps({"schema_version": CONFIG_SCHEMA_VERSION + 99})
+    )
     with pytest.raises(StateError, match="schema_version"):
         read_config()
 
@@ -877,6 +880,92 @@ def test_v8_flight_migration_preserves_alert_state_without_seeding_traffic_gate(
     assert json.loads(path.read_text()) == expected
 
 
+@pytest.mark.parametrize("legacy_hold", [False, True])
+def test_v9_flight_migrates_only_legacy_quota_hold(state_root: Path, legacy_hold: bool):
+    state_root.mkdir(parents=True)
+    old = _make_flight_state(
+        schema_version=9,
+        last_snapshot={"code": "XX123", "dep_gate": "A4"},
+        calendar_events={"boarding": {"event_id": "fixture"}},
+        traffic_recheck={"signature": "fixture", "not_before": "2026-05-17T15:55:00Z"},
+    )
+    old["phase_markers"]["time_to_leave_fired"] = True
+    if legacy_hold:
+        old["traffic_recheck"]["kind"] = "quota_hold"
+    path = state_root / "flight-12345.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    before = path.read_bytes()
+    assert read_flight_state_snapshot(12345) is None
+    assert path.read_bytes() == before
+
+    expected = {**old, "schema_version": 10}
+    if legacy_hold:
+        del expected["traffic_recheck"]
+    assert read_flight_state(12345) == expected
+    assert json.loads(path.read_bytes()) == expected
+    assert read_flight_state_snapshot(12345) == expected
+    migrated_mtime = path.stat().st_mtime_ns
+    assert read_flight_state(12345) == expected
+    assert path.stat().st_mtime_ns == migrated_mtime
+
+
+def test_v9_index_migrates_without_touching_v9_config(state_root: Path):
+    state_root.mkdir(parents=True)
+    index = state_root / ACTIVE_FLIGHTS_FILE
+    config = state_root / CONFIG_FILE
+    index.write_text('{"schema_version":9,"flight_ids":[12345,67890]}', encoding="utf-8")
+    config.write_text('{"schema_version":9,"home_address":"Fixture"}', encoding="utf-8")
+    config_before = config.read_bytes()
+    index_before = index.read_bytes()
+
+    assert read_active_flights_snapshot() == []
+    assert index.read_bytes() == index_before
+    assert read_active_flights() == [12345, 67890]
+    assert json.loads(index.read_bytes()) == {"schema_version": 10, "flight_ids": [12345, 67890]}
+    assert read_active_flights_snapshot() == [12345, 67890]
+    assert read_config() == {"schema_version": 9, "home_address": "Fixture"}
+    assert config.read_bytes() == config_before
+
+
+def test_v9_malformed_records_are_not_rewritten(state_root: Path):
+    state_root.mkdir(parents=True)
+    index = state_root / ACTIVE_FLIGHTS_FILE
+    flight = state_root / "flight-12345.json"
+    index.write_text('{"schema_version":9,"flight_ids":[true]}', encoding="utf-8")
+    malformed_flight = _make_flight_state(schema_version=9, traffic_recheck="corrupted")
+    flight.write_text(json.dumps(malformed_flight), encoding="utf-8")
+    index_before, flight_before = index.read_bytes(), flight.read_bytes()
+
+    with pytest.raises(StateError, match="expected int"):
+        read_active_flights()
+    with pytest.raises(StateError, match="traffic_recheck"):
+        read_flight_state(12345)
+    assert index.read_bytes() == index_before
+    assert flight.read_bytes() == flight_before
+
+
+def test_v9_migration_failed_replace_leaves_original_record(state_root: Path, monkeypatch):
+    state_root.mkdir(parents=True)
+    path = state_root / "flight-12345.json"
+    old = _make_flight_state(schema_version=9, traffic_recheck={"kind": "quota_hold"})
+    path.write_text(json.dumps(old), encoding="utf-8")
+    before = path.read_bytes()
+
+    def reject_replace(src, dst):
+        assert dst == path
+        raise OSError("fixture replacement failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flight_state_module.os, "replace", reject_replace)
+        with pytest.raises(OSError, match="fixture replacement failure"):
+            read_flight_state(12345)
+    assert path.read_bytes() == before
+    assert list(state_root.iterdir()) == [path]
+    expected = {**old, "schema_version": 10}
+    del expected["traffic_recheck"]
+    assert read_flight_state(12345) == expected
+
+
 def test_v6_to_v7_config_migration_bumps_version_without_shape_change(state_root: Path):
     """v6 config files have no shape change at v7 — schema_version bump only."""
     state_root.mkdir(parents=True)
@@ -1140,11 +1229,14 @@ def test_read_active_flights_snapshot_returns_current_payload(state_root: Path):
     assert read_active_flights_snapshot() == [111, 222]
 
 
-def test_read_active_flights_snapshot_skips_old_schema_without_migrating(state_root: Path):
+@pytest.mark.parametrize("legacy_version", [8, 9])
+def test_read_active_flights_snapshot_skips_old_schema_without_migrating(
+    state_root: Path, legacy_version: int
+):
     """Non-owner reader contract: an older schema_version returns [] (no
     usable prior state) and MUST NOT rewrite the file."""
     state_root.mkdir(parents=True)
-    legacy_payload = {"schema_version": STATE_SCHEMA_VERSION - 1, "flight_ids": [999]}
+    legacy_payload = {"schema_version": legacy_version, "flight_ids": [999]}
     path = state_root / ACTIVE_FLIGHTS_FILE
     path.write_text(json.dumps(legacy_payload))
     before_bytes = path.read_bytes()
@@ -1176,6 +1268,8 @@ def test_read_active_flights_snapshot_treats_future_schema_as_no_prior_state(sta
     before_bytes = path.read_bytes()
 
     assert read_active_flights_snapshot() == []
+    with pytest.raises(StateError, match="upgrade flight-assist"):
+        read_active_flights()
     # File on disk unchanged — never downgraded or rewritten.
     assert path.read_bytes() == before_bytes
 
@@ -1190,6 +1284,8 @@ def test_read_flight_state_snapshot_treats_future_schema_as_no_prior_state(state
     before_bytes = path.read_bytes()
 
     assert read_flight_state_snapshot(12345) is None
+    with pytest.raises(StateError, match="upgrade flight-assist"):
+        read_flight_state(12345)
     assert path.read_bytes() == before_bytes
 
 

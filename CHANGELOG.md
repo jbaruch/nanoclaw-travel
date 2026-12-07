@@ -1,5 +1,10 @@
 # Changelog
 
+### Flight Assist
+
+- The owner migrates flight records and the active-flight index from v9 to v10 on read. Config stays at v9. Migration drops legacy route-wide quota holds while preserving snapshots and notice markers. Deploy the Host airport-parking reader with v9/v10 acceptance before enabling the v10 writer.
+- A successful TomTom fallback now retains an explicit Google quota refusal as a bounded Google cooldown, without discarding the fresh estimate or cooling down TomTom.
+
 ## 0.3.40 — 2026-12-07
 
 - Flight Assist tracks Maps quota cooldowns per provider. Eligible polls can still probe for a fresh route estimate so a quota refusal does not suppress a timely leave-by reminder (#427).

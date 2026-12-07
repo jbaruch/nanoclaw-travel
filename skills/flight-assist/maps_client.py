@@ -51,6 +51,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -339,7 +340,12 @@ class MapsClient:
         return ("google", "tomtom") if self._tomtom is not None else ("google",)
 
     def travel_time(
-        self, origin: str, destination: str, *, skip_provider: MapsProvider | None = None
+        self,
+        origin: str,
+        destination: str,
+        *,
+        skip_provider: MapsProvider | None = None,
+        on_google_quota: Callable[[], None] | None = None,
     ) -> TravelTime:
         """Return travel time for one origin→destination pair.
 
@@ -349,6 +355,8 @@ class MapsClient:
         providers fail, raises `MapsError("ALL_PROVIDERS_FAILED", ...)`
         naming what each provider reported. A caller tracking a provider
         cooldown can request only the other provider.
+        `on_google_quota`, when supplied, observes an explicit Google quota
+        refusal before fallback, even if TomTom returns a usable estimate.
 
         Raises:
             ValueError: if either argument is empty
@@ -366,6 +374,8 @@ class MapsClient:
         try:
             return self._google_travel_time(origin, destination)
         except (MapsError, urllib.error.URLError) as google_err:
+            if on_google_quota is not None and is_quota_limited(google_err):
+                on_google_quota()
             if self._tomtom is None or skip_provider == "tomtom":
                 raise
             try:

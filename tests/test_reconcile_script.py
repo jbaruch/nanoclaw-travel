@@ -24,7 +24,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "skills" / "flight-assist"))
 
-from state import STATE_SCHEMA_VERSION  # noqa: E402
+from state import CONFIG_SCHEMA_VERSION  # noqa: E402
 
 SCRIPT = REPO_ROOT / "skills" / "flight-assist" / "scripts" / "reconcile.py"
 
@@ -47,7 +47,7 @@ def _run(env_overrides: dict) -> subprocess.CompletedProcess:
     )
 
 
-def _configured_state(tmp_path: Path) -> Path:
+def _configured_state(tmp_path: Path, *, version: int = CONFIG_SCHEMA_VERSION) -> Path:
     """A state dir whose config names a flight calendar, so the reconcile
     actually reaches the calendar API instead of short-circuiting."""
     state_dir = tmp_path / "state" / "flight-assist"
@@ -55,7 +55,7 @@ def _configured_state(tmp_path: Path) -> Path:
     (state_dir / "config.json").write_text(
         json.dumps(
             {
-                "schema_version": STATE_SCHEMA_VERSION,
+                "schema_version": version,
                 "byair_calendar_name": "Synthetic Flights",
             }
         )
@@ -126,39 +126,51 @@ def test_tier_restricted_exits_nonzero_with_safe_json(tmp_path, calendar_server)
     assert json.loads(result.stdout.strip()) == {"status": "error", "error": "tier"}
 
 
-def test_no_composio_env_is_needed_to_run(tmp_path, calendar_server):
+@pytest.mark.parametrize("config_version", [8, CONFIG_SCHEMA_VERSION])
+def test_no_composio_env_is_needed_to_run(tmp_path, calendar_server, config_version):
     """#638: the container holds no Google credential. With the retired
     COMPOSIO_* vars absent, the script must still run a clean cycle — the
     missing-credentials exit it used to take is gone."""
     calendar_server["status"] = 200
     calendar_server["body"] = json.dumps({"items": []}).encode()
+    state_dir = _configured_state(tmp_path, version=config_version)
     result = _run(
         {
             "GOOGLE_CALENDAR_API_BASE": calendar_server["base_url"],
-            "FLIGHT_ASSIST_STATE_DIR": str(_configured_state(tmp_path)),
+            "FLIGHT_ASSIST_STATE_DIR": str(state_dir),
         }
     )
     assert result.returncode == 0
     # no calendar matched the configured name → nothing to reconcile, cleanly
     assert json.loads(result.stdout.strip())["status"] == "no_calendar"
+    assert json.loads((state_dir / "config.json").read_text()) == {
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "byair_calendar_name": "Synthetic Flights",
+    }
 
 
-def test_state_failure_is_not_mislabeled(tmp_path):
+@pytest.mark.parametrize("config_version", [CONFIG_SCHEMA_VERSION + 1, 999])
+def test_state_failure_is_not_mislabeled(tmp_path, config_version):
     """A corrupt-state failure surfaces as `state`, under its real cause.
 
     The gateway / tier catches are scoped to their own exception types, so a
     StateError raised inside the reconcile run can't be swallowed by one of
     them and mislabeled as a config problem.
     """
+    # No calendar name, so even if the strict check regresses there is no API call.
     state_dir = tmp_path / "state" / "flight-assist"
     state_dir.mkdir(parents=True)
-    # schema_version above the module's current → read_config raises StateError
-    # (forward incompatibility), exercised through the reconcile run.
-    (state_dir / "config.json").write_text('{"schema_version": 999}')
+    config = state_dir / "config.json"
+    before = json.dumps({"schema_version": config_version})
+    config.write_text(before)
     result = _run({"FLIGHT_ASSIST_STATE_DIR": str(state_dir)})
     assert result.returncode == 1
     payload = json.loads(result.stdout.strip())
     assert payload == {"status": "error", "error": "state"}
+    assert f"has schema_version {config_version}, this module is at {CONFIG_SCHEMA_VERSION}" in (
+        result.stderr
+    )
+    assert config.read_text() == before
 
 
 def test_airport_drive_is_retired_marker(tmp_path):

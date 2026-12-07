@@ -1572,7 +1572,11 @@ def _maybe_query_travel_time(
     ).hexdigest()
     quota_deadlines: dict[MapsProvider, str] = {}
     hold_deadline = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
-    if prior_recheck and prior_recheck.get("signature") == signature:
+    if (
+        prior_recheck
+        and prior_recheck.get("signature") == signature
+        and prior_recheck.get("kind") is None
+    ):
         raw_quotas = prior_recheck.get("provider_quota")
         if isinstance(raw_quotas, dict):
             for provider in maps.routing_providers:
@@ -1585,8 +1589,7 @@ def _maybe_query_travel_time(
         raw_deadline = prior_recheck.get("not_before")
         not_before = _parse_iso8601(raw_deadline) if isinstance(raw_deadline, str) else None
         if (
-            prior_recheck.get("kind") is None
-            and early_recheck_allowed
+            early_recheck_allowed
             and not_before is not None
             and now_utc < not_before <= now_utc + _EARLY_MAPS_RECHECK
         ):
@@ -1616,12 +1619,22 @@ def _maybe_query_travel_time(
             skip_provider = cooling
 
     recheck: dict = {"signature": signature}
+    google_refused = False
+
+    def record_google_quota() -> None:
+        nonlocal google_refused
+        google_refused = True
+
     try:
-        if skip_provider is None:
+        if skip_provider is not None:
+            result = maps.travel_time(
+                origin=origin, destination=destination, skip_provider=skip_provider
+            )
+        elif getattr(maps, "routing_providers", ()) != ("google", "tomtom"):
             result = maps.travel_time(origin=origin, destination=destination)
         else:
             result = maps.travel_time(
-                origin=origin, destination=destination, skip_provider=skip_provider
+                origin=origin, destination=destination, on_google_quota=record_google_quota
             )
     except (MapsError, urllib.error.URLError) as maps_err:
         label = "error for flight" if isinstance(maps_err, MapsError) else "transport error"
@@ -1651,6 +1664,8 @@ def _maybe_query_travel_time(
         return None, None
     if probe is not None:
         del quota_deadlines[probe]
+    if google_refused and hold_deadline > now_utc:
+        quota_deadlines["google"] = hold_deadline.isoformat()
     seconds = result.in_traffic_seconds or result.duration_seconds
     if quota_deadlines:
         recheck["provider_quota"] = quota_deadlines

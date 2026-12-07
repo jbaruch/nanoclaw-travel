@@ -37,7 +37,6 @@ sys.path.insert(0, str(REPO_ROOT / "skills" / "flight-assist"))
 import state as state_module  # noqa: E402
 from state import (  # noqa: E402
     ACTIVE_FLIGHTS_FILE,
-    STATE_SCHEMA_VERSION,
     write_active_flights,
     write_flight_state,
 )
@@ -178,21 +177,17 @@ def test_should_sync_malformed_dep_time_is_skipped_not_crashed(state_root):
     assert should is False
 
 
-def test_should_sync_does_not_migrate_old_active_flights(state_root):
+@pytest.mark.parametrize("legacy_version", [1, 8, 9])
+def test_should_sync_does_not_migrate_old_active_flights(state_root, legacy_version):
     """Non-owner reader contract per coding-policy: stateful-artifacts.
 
     sync-tripit is a reader of flight-assist's state; it MUST NOT
-    trigger schema migrations. An on-disk v1 active-flights.json must
-    leave the file's bytes (and mtime) untouched after the precheck
-    runs its gate.
+    trigger schema migrations. Its gate must leave an older on-disk
+    active-flights.json's bytes and mtime untouched.
     """
     state_root.mkdir(parents=True, exist_ok=True)
     active_path = state_root / ACTIVE_FLIGHTS_FILE
-    # Write a v1-shape index by hand. The schema_version is lower than
-    # the module's current STATE_SCHEMA_VERSION, so the owner-side
-    # `read_active_flights` would migrate-and-rewrite. The snapshot
-    # reader the precheck calls must not.
-    legacy_payload = {"schema_version": STATE_SCHEMA_VERSION - 1, "flight_ids": [999]}
+    legacy_payload = {"schema_version": legacy_version, "flight_ids": [999]}
     active_path.write_text(json.dumps(legacy_payload))
     # Backdate mtime so a touch by the precheck would be detectable
     # against a freshly-stat'd "now" — gives the assert real signal.

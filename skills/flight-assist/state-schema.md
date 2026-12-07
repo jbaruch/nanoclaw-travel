@@ -91,14 +91,14 @@ Index of currently-tracked flight IDs. Refreshed daily by the sync-tripit script
 
 ```json
 {
-  "schema_version": 9,
+  "schema_version": 10,
   "flight_ids": [12345, 67890, 11111]
 }
 ```
 
 Fields:
 
-- `schema_version` (int, required) — currently `9`
+- `schema_version` (int, required) — currently `10`
 - `flight_ids` (list of int, required) — every flight the precheck should poll
 
 ### `sync-health.json` — sync failure counters (#326)
@@ -180,7 +180,7 @@ Per-flight state record. One file per tracked flight.
 
 ```json
 {
-  "schema_version": 9,
+  "schema_version": 10,
   "flight_id": 12345,
   "code": "AA2414",
   "ownership": "mine",
@@ -247,7 +247,7 @@ Per-flight state record. One file per tracked flight.
 
 Top-level fields:
 
-- `schema_version` (int, required) — `9`
+- `schema_version` (int, required) — `10`
 - `flight_id` (int, required) — byAir's flight identifier
 - `code` (string, required) — the **marketing** flight designator like `"AA2414"` / `"DL4908"` — what the operator booked and recognizes. Seeded by `sync_tripit` from byAir `list_trips` (whose top-level `code` is the marketing designator) and preserved across polls: the precheck poll uses byAir `get_flight`, whose top-level `code` is the **operating** designator for a codeshare (e.g. `9E4908`, Endeavor operating DL4908), so the poll never overwrites this field. `sync_tripit` also refreshes it from `list_trips` on every retained flight each daily run, healing records a pre-fix poll may have poisoned with the operating designator (#159 Bug 1)
 - `ownership` (string, required) — `"mine"` or `"friend"`
@@ -314,10 +314,12 @@ current verified owner's flight-assist state, only after the matching Host
 authority and protected airport enrollment allow it. Flight Assist remains the
 sole writer.
 
-- Read `active-flights.json` schema 9 and only the schema-9
-  `flight-<flight_id>.json` records named by its index. Require unique positive
-  integer IDs, matching embedded flight IDs, and owner flight records for
-  correlation. Other records do not count as owner flights.
+- During the rollout, accept schemas 9 and 10 independently for
+  `active-flights.json` and each `flight-<flight_id>.json` named by the index.
+  A mixed-version snapshot is expected because the owner migrates files
+  separately. Require unique positive integer IDs, matching embedded flight
+  IDs, and owner flight records for correlation. Other records do not count as
+  owner flights. The parking reader does not use `traffic_recheck`.
 - Read only the home-address field of co-shipped `config.json` schema 9. It is
   private routing input, not notice content or approval.
 - Read bounded consistent regular files from the verified state directory. A
@@ -327,13 +329,18 @@ sole writer.
 This read supplies trip timing and identity evidence only. It does not enroll a
 vehicle, grant a provider call, authorize any notice, or enable the producer.
 
+Deploy and verify the Host reader with dual acceptance **before** enabling
+the Travel release that writes schema 10, including its on-read migrations.
+Remove Host acceptance of schema 9 only after the owner no longer has v9 flight
+or index records. Config remains at schema 9 throughout.
+
 ## Atomic Writes
 
 Every `write_*` helper uses write-to-tmp + `os.replace` in the same directory so a kill mid-write doesn't leave a half-written file. Cross-device renames are not atomic — the state dir must live on a single filesystem.
 
 ## Migration Policy
 
-Today `STATE_SCHEMA_VERSION` and `CONFIG_SCHEMA_VERSION` are both `9` and evolve independently.
+`STATE_SCHEMA_VERSION` is `10` and `CONFIG_SCHEMA_VERSION` remains `9`. They evolve independently.
 
 `state.py`'s owner-side read helpers (`read_config`, `read_active_flights`, `read_flight_state`) enforce these rules against their selected version on `schema_version`:
 
@@ -377,6 +384,21 @@ Config gains optional `ev_planning` owned by `ev_preferences.py`; its complete n
 ### v8 → v9
 
 Per-flight records gain optional `traffic_recheck` metadata. The owner bumps the version on first read without backfilling it, so the first eligible poll still queries Maps. The active-flight index changes version only. Config’s independent 8→9 migration adds the optional venue-radius setting described above.
+
+### v9 → v10 (flight and index only)
+
+Per-flight `traffic_recheck` gains optional per-provider cooldown and recovery metadata
+(`provider_quota`, `last_quota_provider` and `last_recovery_probe`). The owner discards
+legacy `kind: "quota_hold"` metadata on migration rather than guessing which provider refused
+or reusing the route-wide deadline. Other recheck metadata is preserved and stays subject to
+the signature and deadline checks on each eligible poll. A Google quota refusal still creates
+a bounded Google cooldown when TomTom returns a fresh estimate.
+
+The owner validates the migrated records before atomically rewriting them. Snapshots, calendar
+state and notice markers are preserved. The index changes version only and config does not
+migrate. The co-shipped snapshot APIs keep their no-write, no-usable-prior-state fallback for
+mismatched versions, including sync-tripit's bounded mtime check. The separately deployed
+Host reader follows the reader-first rollout above.
 
 ## Bump Procedure
 
@@ -466,4 +488,4 @@ The precheck renders each due notice from its template (`notices.py`), sends it 
 
 The store takes the stateful-artifacts gate-store exception. Unknown versions, malformed records and unreadable files refuse with a repair diagnostic; they never become an empty store. Version 3 is the only accepted version; versions 1 and 2 were migrated in production before this reader shipped. Missing state is first-run state. The precheck is the only reader and writer.
 
-The notice store was introduced without changing the then-current per-flight schema (v8) or its gate values. The current per-flight schema is v9. Existing true flags remain consumed legacy attempts; the notice store creates no synthetic receipts and replays no historical alerts. New flags advance only from confirmed entries in the store. The flags alone remain insufficient evidence that an old notification was delivered.
+The notice store was introduced without changing the then-current per-flight schema (v8) or its gate values. The v10 quota migration also leaves those values unchanged. Existing true flags remain consumed legacy attempts; the notice store creates no synthetic receipts and replays no historical alerts. New flags advance only from confirmed entries in the store. The flags alone remain insufficient evidence that an old notification was delivered.

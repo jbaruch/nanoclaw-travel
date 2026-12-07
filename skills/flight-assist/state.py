@@ -8,8 +8,8 @@ directory via the `FLIGHT_ASSIST_STATE_DIR` environment variable.
 Files written (all JSON with their own top-level schema_version):
 
     config.json                       — schema 9, home/venue/EV preferences
-    active-flights.json               — schema 9, currently-tracked flight_ids
-    flight-<flight_id>.json           — schema 9, per-flight state record
+    active-flights.json               — schema 10, currently-tracked flight_ids
+    flight-<flight_id>.json           — schema 10, per-flight state record
 
     sync-health.json                  — consecutive sync failures, byAir
                                         and internal (own `schema_version: 1`,
@@ -66,7 +66,7 @@ import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-STATE_SCHEMA_VERSION = 9
+STATE_SCHEMA_VERSION = 10
 CONFIG_SCHEMA_VERSION = 9
 
 _DEFAULT_STATE_DIR = "/workspace/state/flight-assist"
@@ -222,8 +222,8 @@ def _migrate(
 ) -> dict:
     """Owner-side schema migration. Upgrades old payloads in place and rewrites.
 
-    Migrations are additive only — non-owner readers see the latest
-    schema after the owner skill (this module) reads any older file.
+    Preserve existing flight and notice state. Non-owner readers see the
+    latest schema after the owner skill (this module) reads an older file.
     Per `coding-policy: stateful-artifacts`, only the owner skill
     migrates; readers from other plugins use the `*_snapshot` entry
     points, which treat any version mismatch as "no usable prior
@@ -231,8 +231,7 @@ def _migrate(
 
     Each branch handles one version transition and they chain: a v1
     record steps 1→2→3 in a single call. Re-running a migration on
-    already-upgraded data is a no-op (each branch guards on the key it
-    adds) so the function is idempotent.
+    already-upgraded data is a no-op.
     """
     version = from_version
     if version == 1:
@@ -306,6 +305,17 @@ def _migrate(
         # Config gains an optional venue radius. Flight records gain optional
         # traffic recheck metadata. Neither needs backfill.
         version = 9
+    if version == 9 and schema_version >= 10:
+        if path.name.startswith(_FLIGHT_FILE_PREFIX) and path.name.endswith(_FLIGHT_FILE_SUFFIX):
+            # A route-wide refusal cannot prove that either provider is cooling.
+            # In particular, never interpret its deadline as a successful estimate.
+            recheck = payload.get("traffic_recheck")
+            if isinstance(recheck, dict) and recheck.get("kind") == "quota_hold":
+                del payload["traffic_recheck"]
+            _validate_flight_state_payload(payload, source=path)
+        elif path.name == ACTIVE_FLIGHTS_FILE:
+            _active_flight_ids(payload)
+        version = 10
     if version != schema_version:
         # Unknown older version: refuse to silently pass through. The
         # branches above are the authoritative list of known upgrade
@@ -621,8 +631,10 @@ def read_active_flights() -> list[int]:
     contract documented in `state-schema.md` is enforced strictly.
     """
     payload = _read_json_with_version(state_dir() / ACTIVE_FLIGHTS_FILE)
-    if payload is None:
-        return []
+    return [] if payload is None else _active_flight_ids(payload)
+
+
+def _active_flight_ids(payload: dict) -> list[int]:
     if "flight_ids" not in payload:
         raise StateError(
             "active-flights.json is missing required field 'flight_ids' — "
@@ -663,25 +675,7 @@ def read_active_flights_snapshot() -> list[int]:
     non-int type.
     """
     payload = _read_json_with_version(state_dir() / ACTIVE_FLIGHTS_FILE, migrate=False)
-    if payload is None:
-        return []
-    if "flight_ids" not in payload:
-        raise StateError(
-            "active-flights.json is missing required field 'flight_ids' — "
-            "remove the file and let the owner skill rewrite it"
-        )
-    flight_ids = payload["flight_ids"]
-    if not isinstance(flight_ids, list):
-        raise StateError(
-            f"active-flights.json has flight_ids of type {type(flight_ids).__name__}, expected list"
-        )
-    for index, fid in enumerate(flight_ids):
-        if not isinstance(fid, int) or isinstance(fid, bool):
-            raise StateError(
-                f"active-flights.json flight_ids[{index}] is "
-                f"{type(fid).__name__} {fid!r}, expected int — fix the file"
-            )
-    return list(flight_ids)
+    return [] if payload is None else _active_flight_ids(payload)
 
 
 def write_active_flights(flight_ids: list[int]) -> None:
