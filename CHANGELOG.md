@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.44 — 2026-12-07
+
+- Reuse route results within one Drive Engine sweep so overlapping checks do not make a second paid request for the same directed pair after an unknown result or a successful TomTom fallback. Retry unknown routes in the next sweep.
+
 ## 0.3.43 — 2026-12-07
 
 - Keep Flight Assist from repeating routing requests after a provider quota refusal while preserving fallback and pending notice delivery. Existing flight state stays on schema 9.

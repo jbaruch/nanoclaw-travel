@@ -1455,8 +1455,11 @@ def test_attendance_v2_full_sweep_commute_outside_and_late_airport(monkeypatch, 
     assert second["data"]["message"] is None
 
 
-@pytest.mark.parametrize("first_proximity", ["google", "failure", "tomtom"])
-def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
+@pytest.mark.parametrize(
+    "first_proximity",
+    ["google", "unknown", "zero-results", "tomtom", "unknown-with-backup", "unknown-with-tomtom"],
+)
+def test_attendance_and_bridge_share_route_evidence_only_within_a_sweep(
     monkeypatch, tmp_path, first_proximity
 ):
     from conference_attendance import record_attendance
@@ -1490,14 +1493,22 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
             ],
         }
     )
+    onsite_end = "2026-09-11T15:45:00Z"
     events = [
+        {
+            "id": "onsite",
+            "summary": "Conference session",
+            "location": "SyntheticConf",
+            "start": {"dateTime": "2026-09-11T15:00:00Z"},
+            "end": {"dateTime": onsite_end},
+        },
         {
             "id": "office",
             "summary": "Client appointment",
             "location": office,
             "start": {"dateTime": "2026-09-11T16:00:00Z"},
             "end": {"dateTime": "2026-09-11T17:00:00Z"},
-        }
+        },
     ]
     monkeypatch.setattr(_EmptyFetcher, "fetch_window", lambda self, **_: events)
     fallback_calls = []
@@ -1505,10 +1516,14 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
     class Backup(maps_client.TomTomClient):
         def travel_time(self, origin, destination):
             fallback_calls.append((origin, destination))
+            if first_proximity == "unknown-with-backup":
+                raise maps_client.MapsError("TOMTOM_ZERO_RESULTS", "No TomTom route")
             return maps_client.TravelTime(250, 360, 1.44, 950, origin, destination, "tomtom")
 
     # Reuse the underlying client deliberately. The memo must belong to the sweep.
-    backup = Backup("offline") if first_proximity == "tomtom" else None
+    backup_succeeds = first_proximity in ("tomtom", "unknown-with-tomtom")
+    has_backup = backup_succeeds or first_proximity == "unknown-with-backup"
+    backup = Backup("offline") if has_backup else None
     client = maps_client.MapsClient("offline", tomtom=backup)
     monkeypatch.setattr(maps_client.MapsClient, "from_env", classmethod(lambda cls, **_: client))
     calls = []
@@ -1520,7 +1535,7 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
         pair = (query["origins"][0], query["destinations"][0])
         calls.append(pair)
         if reject_proximity and pair == outbound and calls.count(outbound) == 1:
-            if first_proximity == "tomtom":
+            if first_proximity in ("zero-results", "tomtom"):
                 return {"status": "OK", "rows": [{"elements": [{"status": "ZERO_RESULTS"}]}]}
             return {"status": "UNKNOWN_ERROR"}
         element = {
@@ -1536,7 +1551,7 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
     monkeypatch.setattr(
         reconcile_sweep,
         "finish_sweep",
-        lambda plan, *_, **_kw: plans.append(plan) or {"data": {}},
+        lambda plan, *_, held, **_kw: plans.append((plan, held)) or {"data": {}},
     )
 
     for sweep, seconds in enumerate((480, 600)):
@@ -1544,16 +1559,25 @@ def test_attendance_and_routing_share_google_estimates_only_within_a_sweep(
         reject_proximity = sweep == 0 and first_proximity != "google"
         calls.clear()
         fallback_calls.clear()
-        reconcile_sweep._run_sweep()
-        expected = dict.fromkeys(traffic, 1)
-        if reject_proximity:
-            expected[outbound] = 2
-        assert Counter(calls) == expected
+        attempts_before = client.distance_matrix_attempts
+        payload = reconcile_sweep._run_sweep()["data"]
+        assert Counter(calls) == dict.fromkeys(traffic, 1)
+        assert payload["distance_matrix_attempts"] - attempts_before == len(calls)
         assert fallback_calls == ([outbound] if reject_proximity and backup is not None else [])
-        drives = {c.desired.kind: c.desired for c in plans[-1].creates}
-        drive = drives["meeting_outbound"]
-        assert (drive.origin, drive.destination) == outbound
-        assert drive.baseline_seconds == seconds
+        plan, held = plans[-1]
+        drives = {c.desired.kind: c.desired for c in plan.creates if c.desired.identity == "office"}
+        if reject_proximity and not backup_succeeds:
+            assert "meeting_outbound" not in drives
+            (bridge,) = held
+            assert bridge.key == ("office", "meeting_outbound")
+            assert bridge.not_before == datetime.fromisoformat(onsite_end)
+            assert bridge.reason.endswith("bridge: route failed")
+        else:
+            assert not held
+            drive = drives["meeting_outbound"]
+            assert (drive.origin, drive.destination) == outbound
+            assert drive.earliest_start == datetime.fromisoformat(onsite_end)
+            assert drive.baseline_seconds == (360 if reject_proximity else seconds)
         drive = drives["meeting_return"]
         assert (drive.origin, drive.destination) == returning
         assert drive.baseline_seconds == 660

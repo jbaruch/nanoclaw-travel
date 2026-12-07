@@ -76,8 +76,12 @@ A Calendar meeting still needs its actual nonempty native ID and complete aware 
 
 Each venue/location pair is asked once per sweep; no persistent store exists. An unavailable distance emits a diagnostic and keeps exact-label behavior; it never proves on-site presence. Legacy row-1 semantics remain literal. Empty aliases still withdraw matching. Row 2 additionally needs the entire interval within one recorded window; an end exactly at its upper boundary is allowed. Overlapping matching occurrences or conflicting presence windows hold for owner repair.
 
-A successful Google estimate is shared with routing only within that sweep and
-only for the exact ordered inputs. Failures and fallback estimates are not shared.
+Attendance and routing share estimates and failed attempts for the exact ordered
+pair until the sweep ends. An unresolved failure, including a quota-held lookup
+with no usable fallback, stays unknown. It does not prove that no route exists.
+A TomTom estimate retains its source and cannot support Google-only text-airport
+routing. When Google quota is held, an airport with only a cached TomTom
+estimate stays unresolved. The next sweep may try the pair again.
 
 `attendance_source.py` supplies validated row-2 presence and occurrence scope to the sweep's one `Itinerary`, then produces daily commutes for the existing reconcile owner. Inside a window the planned position source is `attendance` at the canonical venue. Outside appointments can therefore start there even with a long gap. Return endpoints resolve at their actual end when version-2 attendance is present. Grounded on-site entries still suppress their own anchor legs; genuine venue-to-venue appointment bridges remain.
 
