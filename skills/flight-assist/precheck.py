@@ -74,7 +74,7 @@ from connection_risk import (  # noqa: E402
 # The co-shipped bundle path must be inserted before this import.
 from host_send import REPLY_TIMEOUT_SECONDS, SendError, send_message  # noqa: E402
 from itinerary import CANCELLED, DIVERTED, Transport, parse_time  # noqa: E402
-from maps_client import MapsClient, MapsError  # noqa: E402
+from maps_client import MapsClient, MapsError, is_quota_limited  # noqa: E402
 from notices import compose  # noqa: E402
 from notification_delivery import PHASE_BY_REASON, DeliveryStore, notification_store  # noqa: E402
 from operator_tz import READER_TIMEOUT_SECONDS, OperatorTz, read_operator_tz  # noqa: E402
@@ -140,6 +140,7 @@ _TIME_TO_LEAVE_QUERY_WINDOW_HOURS = 6
 # to use for a notice.
 _EARLY_MAPS_RECHECK = timedelta(minutes=30)
 _LEAVE_BY_REFRESH_LEAD = timedelta(minutes=30)
+_MAPS_QUOTA_HOLD = timedelta(minutes=30)
 
 # Per-call timeout for the byAir HTTP client inside `_run_cycle`. The outer
 # `execFile` budget in agent-runner is 30s; a single slow byAir response at
@@ -1531,8 +1532,8 @@ def _maybe_query_travel_time(
     """Return a fresh estimate, if queried, and optional next-check metadata.
 
     Resolve the cycle's current origin before skipping so a genuine input
-    change can re-query on this very poll. Failures clear the early gate and
-    leave the next flight poll free to retry.
+    change can re-query on this very poll. Only explicit quota failures
+    defer retries, and the hold never stands in for a successful estimate.
     """
     if maps is None or not _in_travel_query_window(departure, now_utc):
         return None, None
@@ -1569,28 +1570,34 @@ def _maybe_query_travel_time(
             ]
         ).encode()
     ).hexdigest()
-    if early_recheck_allowed and prior_recheck and prior_recheck.get("signature") == signature:
+    if prior_recheck and prior_recheck.get("signature") == signature:
+        kind = prior_recheck.get("kind")
         raw_deadline = prior_recheck.get("not_before")
         not_before = _parse_iso8601(raw_deadline) if isinstance(raw_deadline, str) else None
-        if not_before is not None and now_utc < not_before <= now_utc + _EARLY_MAPS_RECHECK:
-            return None, prior_recheck
+        if not_before is not None and now_utc < not_before:
+            if kind == "quota_hold" and not_before <= min(now_utc + _MAPS_QUOTA_HOLD, departure):
+                return None, prior_recheck
+            if (
+                kind is None
+                and early_recheck_allowed
+                and not_before <= now_utc + _EARLY_MAPS_RECHECK
+            ):
+                return None, prior_recheck
     try:
         result = maps.travel_time(origin=origin, destination=destination)
-    except MapsError as maps_err:
+    except (MapsError, urllib.error.URLError) as maps_err:
+        label = "error for flight" if isinstance(maps_err, MapsError) else "transport error"
         print(
-            f"flight-assist precheck: maps error for flight: {maps_err}",
+            f"flight-assist precheck: maps {label}: {maps_err}",
             file=sys.stderr,
         )
-        return None, None
-    except urllib.error.URLError as transport_err:
-        # Transient transport failure to Google (network, DNS, API down).
-        # Degrade just this maps query — return None so time_to_leave
-        # defers to the next cycle. Per `coding-policy: error-handling`
-        # "Specific Exceptions" + "Graceful Fallback".
-        print(
-            f"flight-assist precheck: maps transport error: {transport_err}",
-            file=sys.stderr,
-        )
+        if is_quota_limited(maps_err):
+            not_before = min(now_utc + _MAPS_QUOTA_HOLD, departure)
+            return None, {
+                "signature": signature,
+                "not_before": not_before.isoformat(),
+                "kind": "quota_hold",
+            }
         return None, None
     seconds = result.in_traffic_seconds or result.duration_seconds
     if not early_recheck_allowed or seconds is None:

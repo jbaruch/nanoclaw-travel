@@ -70,13 +70,28 @@ _NO_ROUTE_STATUSES = frozenset(
 class MapsError(Exception):
     """A provider failure, optionally definitive for the requested pair."""
 
-    def __init__(self, status: str, message: str, *, definitive_no_route: bool | None = None):
+    def __init__(
+        self,
+        status: str,
+        message: str,
+        *,
+        definitive_no_route: bool | None = None,
+        quota_limited: bool = False,
+    ):
         super().__init__(f"{status}: {message}")
         self.status = status
         self.message = message
+        self.quota_limited = quota_limited or status == "OVER_QUERY_LIMIT"
         self.definitive_no_route = (
             status in _NO_ROUTE_STATUSES if definitive_no_route is None else definitive_no_route
         )
+
+
+def is_quota_limited(error: MapsError | urllib.error.URLError) -> bool:
+    """Recognize explicit rate limits without interpreting provider error text."""
+    if isinstance(error, MapsError):
+        return error.quota_limited
+    return isinstance(error, urllib.error.HTTPError) and error.code == 429
 
 
 @dataclass(frozen=True)
@@ -344,6 +359,7 @@ class MapsClient:
                         isinstance(err, MapsError) and err.definitive_no_route
                         for err in (google_err, tomtom_err)
                     ),
+                    quota_limited=is_quota_limited(google_err) or is_quota_limited(tomtom_err),
                 ) from tomtom_err
 
     def _google_travel_time(self, origin: str, destination: str) -> TravelTime:

@@ -3495,3 +3495,84 @@ def test_failed_early_refresh_retries_on_the_next_flight_poll(state_root: Path, 
         precheck._run_cycle(now_utc=first + timedelta(minutes=32))
         assert maps.travel_time.call_count == 3
         assert "traffic_recheck" in must(read_flight_state(12345))
+
+
+@pytest.mark.parametrize("failure", ["status", "http", "fallback"])
+def test_quota_hold_survives_between_polls_and_retries_at_expiry(
+    state_root: Path, monkeypatch, failure
+):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T12:30:00Z")
+    first = datetime(2026, 5, 18, 13, 0, tzinfo=UTC)
+    estimate = _FixedTravelMaps(30 * 60).travel_time(origin="", destination="")
+    backup = MagicMock() if failure == "fallback" else None
+    maps = precheck.MapsClient("fixture", tomtom=backup)
+    quota_error = (
+        urllib.error.HTTPError("https://example.invalid", 429, "limited", {}, None)
+        if failure == "http"
+        else precheck.MapsError("OVER_QUERY_LIMIT", "synthetic quota failure")
+    )
+    if backup is not None:
+        backup.travel_time.side_effect = urllib.error.URLError("synthetic fallback failure")
+    google = MagicMock(side_effect=[quota_error, estimate])
+    monkeypatch.setattr(maps, "_google_travel_time", google)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    with patch("precheck.ByAirClient.from_env") as client:
+        byair = client.return_value
+        byair.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+
+        def poll(minutes):
+            return precheck._run_cycle(now_utc=first + timedelta(minutes=minutes))
+
+        assert not any(item["event"]["reason"] == "time_to_leave" for item in poll(0))
+        hold = must(read_flight_state(12345))["traffic_recheck"]
+        assert hold["kind"] == "quota_hold"
+        assert hold["not_before"] == (first + timedelta(minutes=30)).isoformat()
+        assert poll(2) == []
+        assert must(read_flight_state(12345))["traffic_recheck"] == hold
+        google.assert_called_once()
+        assert poll(30) == []
+        assert google.call_count == 2
+        assert byair.get_flight.call_count == 3
+        assert set(must(read_flight_state(12345))["traffic_recheck"]) == {
+            "signature",
+            "not_before",
+        }
+
+
+@pytest.mark.parametrize(
+    ("failure", "expect_hold"),
+    [
+        (precheck.MapsError("REQUEST_DENIED", "not quota: OVER_QUERY_LIMIT"), False),
+        (urllib.error.URLError("synthetic timeout"), False),
+        (precheck.MapsError("OVER_QUERY_LIMIT", "synthetic quota failure"), True),
+    ],
+)
+def test_changed_route_bypasses_quota_hold_and_other_failures_do_not_hold(failure, expect_hold):
+    now = datetime(2026, 5, 18, 13, 0, tzinfo=UTC)
+    maps = MagicMock()
+    estimate = _FixedTravelMaps(30 * 60).travel_time(origin="", destination="")
+    maps.travel_time.side_effect = [failure, estimate]
+    origin = "First origin"
+    kwargs = dict(
+        maps=maps,
+        resolve_origin=lambda: origin,
+        raw_flight=_bna_flight(),
+        scheduled_dep_time="2026-05-18T17:00:00+00:00",
+        departure=now + timedelta(hours=4),
+        at_airport=False,
+        prev_polled_at=None,
+        early_recheck_allowed=True,
+    )
+    seconds, hold = precheck._maybe_query_travel_time(**kwargs, now_utc=now, prior_recheck=None)
+    assert seconds is None
+    assert (hold is not None) == expect_hold
+    if expect_hold:
+        origin = "Changed origin"
+    seconds, gate = precheck._maybe_query_travel_time(
+        **kwargs, now_utc=now + timedelta(minutes=2), prior_recheck=hold
+    )
+    assert seconds == 30 * 60
+    assert gate is not None and "kind" not in gate
+    maps.travel_time.side_effect = ValueError("unexpected bug")
+    with pytest.raises(ValueError, match="unexpected bug"):
+        precheck._maybe_query_travel_time(**kwargs, now_utc=now, prior_recheck=None)
