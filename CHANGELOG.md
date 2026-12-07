@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.39 — 2026-12-07
+
+- Avoid redundant Distance Matrix calls on unchanged Drive Engine sweeps by reusing route and lodging estimates during planning (#428).
+
 ## 0.3.38 — 2026-12-07
 
 - Publish unchanged Travel content through the updated Coding Policy publishers (#425).
