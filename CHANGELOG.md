@@ -1,13 +1,14 @@
 # Changelog
 
-### Flight Assist
+## 0.3.41 — 2026-12-07
 
+- Flight Assist tracks Maps quota cooldowns per provider. Eligible polls can still probe for a fresh route estimate so a quota refusal does not suppress a timely leave-by reminder (#427).
 - Flight Assist normalizes legacy flight records and the active-flight index in memory and persists v10 only on ordinary owner writes. Normalization drops legacy route-wide quota holds while preserving snapshots and notice markers. Drive Engine reads mixed records without rewriting Flight Assist state. Config stays at v9. Deploy the Host airport-parking reader with v9/v10 acceptance before enabling the v10 writer.
 - A successful TomTom fallback now retains an explicit Google quota refusal as a bounded Google cooldown, without discarding the fresh estimate or cooling down TomTom.
 
 ## 0.3.40 — 2026-12-07
 
-- Flight Assist tracks Maps quota cooldowns per provider. Eligible polls can still probe for a fresh route estimate so a quota refusal does not suppress a timely leave-by reminder (#427).
+- Publish the read-only Host airport-parking contract for mixed schema-9 and schema-10 flight state. Config stays at schema 9, and this release does not change the writer or runtime.
 
 ## 0.3.39 — 2026-12-07
 

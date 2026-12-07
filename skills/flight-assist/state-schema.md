@@ -311,23 +311,31 @@ Each entry's fields:
 ## Read-only airport parking input
 
 Contract: flight-assist-airport-parking-read-v1
+Reader compatibility: flight-assist-airport-parking-read-v2
 
 The private NanoClaw Host airport parking producer may read these files in the
 current verified owner's flight-assist state, only after the matching Host
 authority and protected airport enrollment allow it. Flight Assist remains the
 sole writer.
 
-- During the rollout, accept schemas 9 and 10 independently for
-  `active-flights.json` and each `flight-<flight_id>.json` named by the index.
-  A mixed-version snapshot is expected because the owner writes files
-  separately. Require unique positive integer IDs, matching embedded flight
-  IDs, and owner flight records for correlation. Other records do not count as
-  owner flights. The parking reader does not use `traffic_recheck`.
+- Accept only integer schemas 9 and 10 for `active-flights.json` and each
+  indexed `flight-<flight_id>.json`, independently. The index and records may
+  have different supported versions, including within the same trip. Require
+  unique positive integer index IDs and matching embedded flight IDs. Only
+  indexed records with `ownership: "mine"` count as owner flights.
+- Both versions use the same in-memory parking projection. Use trip and airport
+  IDs, scheduled departure and arrival, poll time, and the needed
+  `last_snapshot` fields (airport codes, departure airport name, operational
+  departure and arrival times, and computed status). Use scheduled times when
+  operational times are absent. Ignore `traffic_recheck` in both versions,
+  including v10 provider quota and recovery metadata, as well as calendar
+  state and notice markers.
 - Read only the home-address field of co-shipped `config.json` schema 9. It is
   private routing input, not notice content or approval.
 - Read bounded consistent regular files from the verified state directory. A
-  missing, malformed, unreadable, or unsupported snapshot is incomplete, not an
-  empty trip. Do not migrate, repair, or write any of these files.
+  missing, malformed, unreadable, inconsistent, or unsupported input is
+  incomplete, not an empty trip. Hold parking processing on incomplete input.
+  Do not migrate, repair, or write any of these files.
 
 This read supplies trip timing and identity evidence only. It does not enroll a
 vehicle, grant a provider call, authorize any notice, or enable the producer.
