@@ -157,6 +157,7 @@ def _read_json_with_version(
     migrate: bool = True,
     schema_version: int = STATE_SCHEMA_VERSION,
     missing: dict | None = None,
+    read_only_older_versions: tuple[int, ...] = (),
 ) -> dict | None:
     """Read a JSON file, validate schema_version. Return `missing` if absent.
 
@@ -172,8 +173,9 @@ def _read_json_with_version(
       lower versions raise StateError. A HIGHER version raises
       StateError — the owner is authoritative for its schema and must
       never run behind its own state files.
-    - `migrate=False` (non-owner reader path): both LOWER and HIGHER
-      versions return None per `coding-policy: stateful-artifacts` —
+    - `migrate=False` (non-owner reader path): explicitly supported older
+      versions return their payload unchanged; all other mismatches return
+      None per `coding-policy: stateful-artifacts` —
       "no usable prior state". Non-owner readers must NOT migrate
       (lower: the next owner-skill invocation upgrades the file) and
       a newer record means the reader is lagging, not that the state
@@ -216,7 +218,7 @@ def _read_json_with_version(
         )
     if version < schema_version:
         if not migrate:
-            return None
+            return payload if version in read_only_older_versions else None
         payload = _migrate(payload, from_version=version, path=path, schema_version=schema_version)
     return payload
 
@@ -337,9 +339,17 @@ def read_config() -> dict | None:
 
 
 def read_config_snapshot() -> dict | None:
-    """Return {} for unconfigured, None for unsupported, or the accepted config."""
+    """Read config 8 or 9 without migration, {} if absent, None if unsupported.
+
+    Version 8 has the same shape except for the optional venue radius.
+    Drive uses its normal default when that key is absent in either version.
+    """
     return _read_json_with_version(
-        state_dir() / CONFIG_FILE, migrate=False, schema_version=CONFIG_SCHEMA_VERSION, missing={}
+        state_dir() / CONFIG_FILE,
+        migrate=False,
+        schema_version=CONFIG_SCHEMA_VERSION,
+        missing={},
+        read_only_older_versions=(8,),
     )
 
 

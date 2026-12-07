@@ -672,11 +672,15 @@ def build_plan(
 
 
 _FLIGHT_STATE_RECOVERY = (
-    "Retry after Flight Assist sync completes. "
-    "If the state remains stale, run Flight Assist repair."
+    "Wait for the next sync-tripit sync. If the state remains stale, follow "
+    "'Diagnose a failed precheck run' in skills/sync-tripit/SKILL.md."
 )
 _INDEX_UNAVAILABLE = (
     f"active-flights.json is missing or has an unsupported version. {_FLIGHT_STATE_RECOVERY}"
+)
+_CONFIG_RECOVERY = (
+    "Have the Flight Assist owner check config.json permissions or restore a known-good "
+    "compatible config. If a newer version wrote it, upgrade the co-shipped Travel plugin."
 )
 
 
@@ -1863,7 +1867,7 @@ def _run_sweep() -> dict:
         if config is None:
             raise StateError("config.json has an unsupported version")
     except (OSError, StateError) as exc:
-        raise StateError(f"{exc}. {_FLIGHT_STATE_RECOVERY}") from exc
+        raise StateError(f"{exc}. {_CONFIG_RECOVERY}") from exc
     if "ev_planning" in config:
         from ev_preferences import validate_ev_preferences
 

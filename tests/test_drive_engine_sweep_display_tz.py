@@ -16,6 +16,7 @@ the day the suite runs.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.request
 from collections import Counter
@@ -149,7 +150,11 @@ def _stub_index_sweep(monkeypatch, tmp_path, events):
     """Run real planning and apply with local Flight Assist state and a fake calendar."""
     import calendar_apply
 
-    real_build, real_finish = reconcile_sweep.build_plan, reconcile_sweep.finish_sweep
+    real_meetings, real_build, real_finish = (
+        reconcile_sweep.meeting_desired_blocks,
+        reconcile_sweep.build_plan,
+        reconcile_sweep.finish_sweep,
+    )
     _stub_live_clients(monkeypatch, lambda: None, tmp_path, stub_flight_state=False)
     flight_dir = tmp_path / "flight-assist"
     flight_dir.mkdir()
@@ -173,6 +178,7 @@ def _stub_index_sweep(monkeypatch, tmp_path, events):
             writes.append(("delete", arguments["event_id"]))
 
     monkeypatch.setattr(google_calendar_client, "GoogleCalendarClient", Calendar)
+    monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meetings)
     monkeypatch.setattr(reconcile_sweep, "build_plan", real_build)
     monkeypatch.setattr(reconcile_sweep, "finish_sweep", real_finish)
     return writes
@@ -273,30 +279,121 @@ def test_sweep_reconciles_airport_block_only_with_complete_indexed_state(
     if error is None:
         assert "error" not in payload["data"]
         if not delete:
-            assert "Flight Assist sync" in payload["data"]["flight_index_warning"]
+            warning = payload["data"]["flight_index_warning"]
+            assert "Wait for the next sync-tripit sync" in warning
+            assert "Diagnose a failed precheck run" in warning
     else:
         assert payload["wake_agent"] is False
         assert error in payload["data"]["error"]
-        assert "Flight Assist sync" in payload["data"]["error"]
-        assert "Flight Assist repair" in payload["data"]["error"]
+        assert "Wait for the next sync-tripit sync" in payload["data"]["error"]
+        assert "Diagnose a failed precheck run" in payload["data"]["error"]
         assert payload["data"]["error"] in output.err
     assert {path.name: path.read_bytes() for path in flight_dir.iterdir()} == before
 
 
-@pytest.mark.parametrize("version", [8, 10])
-def test_sweep_holds_before_apply_for_unsupported_config(monkeypatch, tmp_path, capsys, version):
+@pytest.mark.parametrize("version", [8, 9])
+def test_sweep_applies_meeting_drives_without_rewriting_config(
+    monkeypatch, tmp_path, capsys, version
+):
+    from block_codec import parse_block
+    from conference_attendance import DEFAULT_VENUE_RADIUS_METERS
+
     writes = _stub_index_sweep(monkeypatch, tmp_path, [])
     path = tmp_path / "flight-assist" / "config.json"
-    before = json.dumps({"schema_version": version, "home_address": "Fixture Home"}).encode()
+    before = f'{{ "schema_version": {version}, "home_address": "Fixture Home" }}\n'.encode()
     path.write_bytes(before)
+    os.utime(path, (1_600_000_000, 1_600_000_000))
+    mtime = path.stat().st_mtime_ns
+    monkeypatch.setattr(
+        _EmptyFetcher,
+        "fetch_window",
+        lambda self, **_: [
+            {
+                "id": "downtown",
+                "summary": "Downtown meeting",
+                "location": "42 Example Ave",
+                "start": {"dateTime": "2026-09-11T18:00:00Z"},
+                "end": {"dateTime": "2026-09-11T19:00:00Z"},
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        reconcile_sweep, "make_route", lambda *_args, **_kwargs: lambda *_: timedelta(minutes=40)
+    )
+    radii = []
+    real_attendance_nearby = reconcile_sweep.attendance_nearby
+
+    def record_radius(events, attendances, maps, radius):
+        radii.append(radius)
+        return real_attendance_nearby(events, attendances, maps, radius)
+
+    monkeypatch.setattr(reconcile_sweep, "attendance_nearby", record_radius)
+
+    assert reconcile_sweep.main() == 0
+    assert "error" not in json.loads(capsys.readouterr().out)["data"]
+    assert radii == [DEFAULT_VENUE_RADIUS_METERS]
+    assert [action for action, _ in writes] == ["create", "create"]
+    blocks = {}
+    for i, (_, arguments) in enumerate(writes):
+        block = parse_block({**arguments, "id": f"created-drive-{i}"})
+        assert block is not None
+        assert block.identity == "downtown"
+        blocks[block.kind] = (block.origin, block.destination)
+    assert blocks == {
+        "meeting_outbound": ("Fixture Home", "42 Example Ave"),
+        "meeting_return": ("42 Example Ave", "Fixture Home"),
+    }
+    assert path.read_bytes() == before
+    assert path.stat().st_mtime_ns == mtime
+
+
+@pytest.mark.parametrize(
+    ("before", "reason", "unreadable"),
+    [
+        (b'{"schema_version": 7}', "unsupported version", False),
+        (b'{"schema_version": 10}', "unsupported version", False),
+        (b"{", "not valid JSON", False),
+        (b"{}", "missing schema_version", False),
+        (b'{"schema_version": 9}', "Permission denied", True),
+    ],
+)
+def test_sweep_holds_before_apply_for_unusable_config(
+    monkeypatch, tmp_path, capsys, before, reason, unreadable
+):
+    writes = _stub_index_sweep(monkeypatch, tmp_path, [])
+    path = tmp_path / "flight-assist" / "config.json"
+    path.write_bytes(before)
+    mtime = path.stat().st_mtime_ns
+
+    if unreadable:
+        real_read_text = Path.read_text
+
+        def read_text(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError(f"Permission denied reading {path}")
+            return real_read_text(candidate, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+
+    def unexpected_calendar():
+        pytest.fail("Unusable config must stop the sweep before accessing Calendar")
+
+    monkeypatch.setattr(google_calendar_client, "GoogleCalendarClient", unexpected_calendar)
 
     assert reconcile_sweep.main() == 0
     output = capsys.readouterr()
-    error = json.loads(output.out)["data"]["error"]
-    assert "config.json" in error and "Flight Assist repair" in error
+    payload = json.loads(output.out)
+    assert payload["wake_agent"] is False
+    error = payload["data"]["error"]
+    assert reason in error
+    assert "config.json" in error and "Flight Assist owner" in error
+    assert "restore a known-good compatible config" in error
+    assert "upgrade the co-shipped Travel plugin" in error
+    assert "sync-tripit" not in error
     assert error in output.err
     assert writes == []
     assert path.read_bytes() == before
+    assert path.stat().st_mtime_ns == mtime
 
 
 def test_sweep_passes_the_operator_zone_to_the_meeting_planner(monkeypatch, tmp_path):
