@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.38 — 2026-12-07
+
+- Publish unchanged Travel content through the updated Coding Policy publishers (#425).
+
 ## 0.3.37 — 2026-12-06
 
 - Publish the read-only Flight Assist input contract for protected airport parking (#423).
