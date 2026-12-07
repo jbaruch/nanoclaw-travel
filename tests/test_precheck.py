@@ -3573,6 +3573,9 @@ def test_google_quota_survives_tomtom_success_and_next_cycle(state_root, monkeyp
     first = datetime(2026, 5, 18, 15, 54, tzinfo=UTC)
     calls: list[str] = []
     raw = _bna_flight(computed_status="check_in_open")
+    coordinates: tuple[float, float] | None = (36.2, -87.0)
+    monkeypatch.setattr(precheck, "fresh_live_coordinates", lambda _: coordinates)
+    monkeypatch.setattr(precheck, "resolve_effective_home", lambda address, **kwargs: address)
 
     def google(*_):
         calls.append("google")
@@ -3602,14 +3605,146 @@ def test_google_quota_survives_tomtom_success_and_next_cycle(state_root, monkeyp
             "google": (first + timedelta(minutes=30)).isoformat()
         }
         assert "traffic_recheck" not in must(read_flight_state(12345))
+        coordinates = (36.2001, -87.0001)
+        raw["depTime"] = "2026-05-18T16:50:00Z"
         precheck._run_cycle(now_utc=first + timedelta(minutes=2))
         assert calls == ["google", "tomtom", "tomtom"]
         assert json.loads(quota_file.read_bytes()) == data
-        raw["depAirport"]["name"] = "Changed airport"
+        coordinates = None
         precheck._run_cycle(now_utc=first + timedelta(minutes=4))
-        assert calls == ["google", "tomtom", "tomtom", "google", "tomtom"]
+        assert calls == ["google"] + ["tomtom"] * 3
+        assert json.loads(quota_file.read_bytes()) == data
+        coordinates = (36.201, -87.001)
+        precheck._run_cycle(now_utc=first + timedelta(minutes=6))
+        assert calls == ["google"] + ["tomtom"] * 4
+        assert json.loads(quota_file.read_bytes()) == data
+        raw["depAirport"]["name"] = "Changed airport"
+        precheck._run_cycle(now_utc=first + timedelta(minutes=8))
+        assert calls == ["google"] + ["tomtom"] * 4 + ["google", "tomtom"]
         updated = json.loads(quota_file.read_bytes())
         assert updated["flights"]["12345"]["signature"] != data["flights"]["12345"]["signature"]
+
+
+@pytest.mark.parametrize(
+    ("minutes_since_refusal", "minutes_until_leave_by"),
+    [(-1, 60), (2, 5), (2, 0)],
+    ids=["clock-rollback", "earlier-leave-by", "leave-by-now"],
+)
+def test_recorded_quota_deadline_survives_clock_and_leave_by_changes(
+    state_root, monkeypatch, minutes_since_refusal, minutes_until_leave_by
+):
+    state_root.mkdir(parents=True)
+    first = datetime(2026, 5, 18, 15, 54, tzinfo=UTC)
+    expiry = first + timedelta(minutes=30)
+    backup = TomTomClient("fixture")
+    maps = MapsClient("fixture", tomtom=backup)
+    google = MagicMock(side_effect=precheck.MapsError("OVER_QUERY_LIMIT", "fixture quota"))
+    tomtom = MagicMock(return_value=TravelTime(600, 600, 1.0, 10000, "origin", "airport", "tomtom"))
+    monkeypatch.setattr(maps, "_google_travel_time", google)
+    monkeypatch.setattr(backup, "travel_time", tomtom)
+
+    def query(now, latest_leave_by):
+        return precheck._query_maps_with_quota(
+            maps,
+            precheck.MapsQuotaStore.load(),
+            12345,
+            "a" * 64,
+            "home",
+            "airport",
+            now,
+            latest_leave_by,
+        )
+
+    query(first, first + timedelta(hours=1))
+    path = state_root / "maps-quota.json"
+    recorded = path.read_bytes()
+    assert json.loads(recorded)["flights"]["12345"]["deadlines"] == {"google": expiry.isoformat()}
+
+    now = first + timedelta(minutes=minutes_since_refusal)
+    assert query(now, now + timedelta(minutes=minutes_until_leave_by)) is tomtom.return_value
+    google.assert_called_once()
+    assert tomtom.call_count == 2
+    assert path.read_bytes() == recorded
+
+    google.side_effect = None
+    google.return_value = TravelTime(600, 600, 1.0, 10000, "origin", "airport", "google")
+    assert query(expiry, first + timedelta(hours=1)) is google.return_value
+    assert google.call_count == 2
+    assert json.loads(path.read_bytes())["flights"] == {}
+
+
+def test_failed_single_hold_recovery_probe_is_not_repeated(state_root, monkeypatch):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T15:40:00Z")
+    first = datetime(2026, 5, 18, 15, 54, tzinfo=UTC)
+    backup = TomTomClient("fixture")
+    maps = MapsClient("fixture", tomtom=backup)
+    calls = MagicMock()
+    timeout = urllib.error.URLError(TimeoutError())
+    calls.google.side_effect = [
+        precheck.MapsError("OVER_QUERY_LIMIT", "fixture quota"),
+        timeout,
+        timeout,
+        timeout,
+    ]
+    calls.tomtom.side_effect = [
+        TravelTime(1800, 1800, 1.0, 10000, "origin", "airport", "tomtom"),
+        timeout,
+        timeout,
+        timeout,
+    ]
+    monkeypatch.setattr(maps, "_google_travel_time", calls.google)
+    monkeypatch.setattr(backup, "travel_time", calls.tomtom)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    monkeypatch.setattr(precheck, "resolve_effective_home", lambda address, **kwargs: address)
+    path = state_root / "maps-quota.json"
+
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+        precheck._run_cycle(now_utc=first)
+        precheck._run_cycle(now_utc=first + timedelta(minutes=2))
+        assert [entry[0] for entry in calls.mock_calls] == ["google", "tomtom", "tomtom", "google"]
+        recorded = path.read_bytes()
+        row = json.loads(recorded)["flights"]["12345"]
+        assert row["deadlines"] == {"google": (first + timedelta(minutes=30)).isoformat()}
+        assert row["hint"] == {"kind": "failed_probe", "provider": "google"}
+
+        calls.reset_mock()
+        for minutes in (4, 6):
+            precheck._run_cycle(now_utc=first + timedelta(minutes=minutes))
+            assert path.read_bytes() == recorded
+        assert [entry[0] for entry in calls.mock_calls] == ["tomtom", "tomtom"]
+
+
+def test_held_google_recovers_after_tomtom_timeout(state_root, monkeypatch):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T15:40:00Z")
+    first = datetime(2026, 5, 18, 15, 54, tzinfo=UTC)
+    backup = TomTomClient("fixture")
+    maps = MapsClient("fixture", tomtom=backup)
+    calls = MagicMock()
+    calls.google.side_effect = [
+        precheck.MapsError("OVER_QUERY_LIMIT", "fixture quota"),
+        TravelTime(600, 600, 1.0, 10000, "origin", "airport", "google"),
+    ]
+    calls.tomtom.side_effect = [
+        TravelTime(480, 480, 1.0, 10000, "origin", "airport", "tomtom"),
+        urllib.error.URLError(TimeoutError()),
+    ]
+    monkeypatch.setattr(maps, "_google_travel_time", calls.google)
+    monkeypatch.setattr(backup, "travel_time", calls.tomtom)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    monkeypatch.setattr(precheck, "resolve_effective_home", lambda address, **kwargs: address)
+
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = _bna_flight(
+            computed_status="check_in_open", dep_time="2026-05-18T16:21:00Z"
+        )
+        precheck._run_cycle(now_utc=first)
+        events = precheck._run_cycle(now_utc=first + timedelta(minutes=2))
+
+    assert [entry[0] for entry in calls.mock_calls] == ["google", "tomtom", "tomtom", "google"]
+    (notice,) = [item["event"] for item in events if item["event"]["reason"] == "time_to_leave"]
+    assert datetime.fromisoformat(notice["leave_by"]) == first + timedelta(minutes=2)
+    assert json.loads((state_root / "maps-quota.json").read_bytes())["flights"] == {}
 
 
 def test_both_cooling_probes_once_per_poll_and_timeout_does_not_extend(state_root, monkeypatch):

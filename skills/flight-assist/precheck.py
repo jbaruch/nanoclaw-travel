@@ -1591,8 +1591,13 @@ def _maybe_query_travel_time(
         not_before = _parse_iso8601(raw_deadline) if isinstance(raw_deadline, str) else None
         if not_before is not None and now_utc < not_before <= now_utc + _EARLY_MAPS_RECHECK:
             return None, prior_recheck
+    # Quota admission follows the flight and airport, not the origin or the
+    # inputs that determine traffic freshness.
+    quota_signature = sha256(
+        json.dumps([destination, dep_airport.get("id"), dep_airport.get("code")]).encode()
+    ).hexdigest()
     result = _query_maps_with_quota(
-        maps, quota, flight_id, signature, origin, destination, now_utc, latest_leave_by
+        maps, quota, flight_id, quota_signature, origin, destination, now_utc, latest_leave_by
     )
     if result is None:
         return None, None
@@ -1622,13 +1627,13 @@ def _query_maps_with_quota(
     prior = quota.get(flight_id)
     if prior and prior["signature"] != signature:
         prior = None
-    hold_until = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
     deadlines: dict[MapsProvider, str] = {}
     if prior:
+        # Apply the current poll's cap to new refusals, not recorded deadlines.
         deadlines = {
             provider: deadline
             for provider, deadline in prior["deadlines"].items()
-            if provider in providers and now_utc < datetime.fromisoformat(deadline) <= hold_until
+            if provider in providers and now_utc < datetime.fromisoformat(deadline)
         }
     hint: QuotaHint | None = prior.get("hint") if prior else None
     only: MapsProvider | None = None
@@ -1647,23 +1652,39 @@ def _query_maps_with_quota(
         only = next(provider for provider in providers if provider not in deadlines)
 
     limited: set[MapsProvider] = set()
-    result = None
-    try:
-        if providers:
-            result = maps.travel_time(
-                origin=origin, destination=destination, only_provider=only, on_quota=limited.add
-            )
-        else:
-            result = maps.travel_time(origin=origin, destination=destination)
-    except (MapsError, urllib.error.URLError) as error:
-        label = "error for flight" if isinstance(error, MapsError) else "transport error"
-        print(f"flight-assist precheck: maps {label}: {error}", file=sys.stderr)
+
+    def attempt(provider: MapsProvider | None) -> TravelTime | None:
+        try:
+            if providers:
+                return maps.travel_time(
+                    origin=origin,
+                    destination=destination,
+                    only_provider=provider,
+                    on_quota=limited.add,
+                )
+            return maps.travel_time(origin=origin, destination=destination)
+        except (MapsError, urllib.error.URLError) as error:
+            label = "error for flight" if isinstance(error, MapsError) else "transport error"
+            print(f"flight-assist precheck: maps {label}: {error}", file=sys.stderr)
+            return None
+
+    result = attempt(only)
+    if result is None and only is not None and deadlines and not probe and not limited:
+        # A failed recovery probe has already used this hold's retry.
+        alternate = next(iter(deadlines))
+        if hint != {"kind": "failed_probe", "provider": alternate}:
+            only = alternate
+            probe = True
+            result = attempt(only)
 
     if result is not None and only is not None:
         deadlines.pop(only, None)
-    if hold_until > now_utc:
+    new_deadline = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
+    if new_deadline > now_utc:
         for provider in limited:
-            deadlines[provider] = hold_until.astimezone(UTC).isoformat()
+            previous = deadlines.get(provider)
+            if previous is None or new_deadline > datetime.fromisoformat(previous):
+                deadlines[provider] = new_deadline.astimezone(UTC).isoformat()
     if probe and result is None and only is not None:
         hint = {"kind": "failed_probe", "provider": only}
     elif len(deadlines) == 2 and len(limited) == 1:

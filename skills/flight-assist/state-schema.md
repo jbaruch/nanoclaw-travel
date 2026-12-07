@@ -377,17 +377,22 @@ this file, and it does not change the flight, index, config, or
 
 The file is limited to 768 KiB and 2,048 flight rows. Keys inside `flights` are
 canonical positive decimal flight IDs of at most 20 digits. Each row requires
-the existing lowercase SHA-256 route signature and one or both provider
+the lowercase SHA-256 quota scope signature and one or both provider
 deadlines (`google`, `tomtom`) as UTC RFC 3339 timestamps. It may include
 `hint`, an object with exactly `kind` (`quota_refusal` or `failed_probe`) and
 `provider` (a provider with a deadline in that row). Unknown fields and
 duplicate keys are rejected. The file contains no routing strings, estimates,
 provider responses, or notice state.
 
-Only explicit provider quota replies create or extend deadlines, by at most
-30 minutes and no later than the flight's latest leave-by. Only a matching route
-can use a deadline. Precheck prunes expired deadlines and inactive flight IDs.
-It prefers an available provider. When all configured providers are cooling,
+Only explicit provider quota replies create or extend deadlines. A new deadline
+is capped at 30 minutes from the refusal and at the latest leave-by at that time.
+Neither a clock rollback nor a change to leave-by shortens a recorded deadline.
+The scope follows the flight and departure airport, independent of the origin,
+GPS availability, or departure time. Traffic rechecks still use the exact route
+inputs. Precheck prunes expired deadlines and inactive flight IDs. It prefers an
+available provider. If that provider fails for a non-quota reason, it may probe
+the held alternate once. A failed probe suppresses further single-held-provider
+probes until its hold expires. When all configured providers are cooling,
 it probes at most one on an otherwise eligible poll, favoring the alternate
 after a failed probe, then the earliest expiry, then the alternate after the
 last quota refusal. A timeout never extends a hold. A successful probe clears
