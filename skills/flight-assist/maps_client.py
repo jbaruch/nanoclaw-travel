@@ -67,6 +67,7 @@ _TOMTOM_ROUTE_ENDPOINT = "https://api.tomtom.com/routing/1/calculateRoute"
 _NO_ROUTE_STATUSES = frozenset(
     {"NOT_FOUND", "ZERO_RESULTS", "TOMTOM_GEOCODE_ZERO_RESULTS", "TOMTOM_ZERO_RESULTS"}
 )
+MapsProvider = Literal["google", "tomtom"]
 
 
 class MapsError(Exception):
@@ -79,6 +80,22 @@ class MapsError(Exception):
         self.definitive_no_route = (
             status in _NO_ROUTE_STATUSES if definitive_no_route is None else definitive_no_route
         )
+
+
+def _report_quota(
+    provider: MapsProvider,
+    error: MapsError | urllib.error.URLError,
+    report: Callable[[MapsProvider], None] | None,
+    *,
+    on_google_quota: Callable[[], None] | None = None,
+) -> None:
+    if (isinstance(error, urllib.error.HTTPError) and error.code == 429) or (
+        provider == "google" and isinstance(error, MapsError) and error.status == "OVER_QUERY_LIMIT"
+    ):
+        if report is not None:
+            report(provider)
+        if provider == "google" and on_google_quota is not None:
+            on_google_quota()
 
 
 @dataclass(frozen=True)
@@ -314,11 +331,17 @@ class MapsClient:
             tomtom = TomTomClient.from_env(env_var=tomtom_env_var, timeout=timeout)
         return cls(api_key, timeout=timeout, tomtom=tomtom)
 
+    @property
+    def routing_providers(self) -> tuple[MapsProvider, ...]:
+        return ("google", "tomtom") if self._tomtom is not None else ("google",)
+
     def travel_time(
         self,
         origin: str,
         destination: str,
         *,
+        only_provider: MapsProvider | None = None,
+        on_quota: Callable[[MapsProvider], None] | None = None,
         skip_provider: Literal["google"] | None = None,
         on_google_quota: Callable[[], None] | None = None,
     ) -> TravelTime:
@@ -328,9 +351,13 @@ class MapsClient:
         failure, falls back to TomTom when a backup is configured. Per
         `coding-policy: error-handling` "Graceful Fallback": when both
         providers fail, raises `MapsError("ALL_PROVIDERS_FAILED", ...)`
-        naming what each provider reported. A caller may skip Google for
-        this request, or observe an explicit Google quota refusal before
-        fallback without changing the result of the request.
+        naming what each provider reported.
+
+        A caller managing cooldowns can restrict this attempt to one provider.
+        Explicit quota refusals are reported before fallback, even if the
+        fallback succeeds. The callback receives only the provider identity.
+        Drive callers can use `skip_provider="google"` for a TomTom-only
+        attempt and `on_google_quota` for a no-argument, Google-only callback.
 
         Raises:
             ValueError: if either argument is empty
@@ -340,23 +367,19 @@ class MapsClient:
         if not origin or not destination:
             raise ValueError("travel_time: origin and destination are required")
 
-        if skip_provider == "google":
-            if self._tomtom is None:
-                raise MapsError("NO_BACKUP", "TomTom backup is not configured")
-            return self._tomtom.travel_time(origin, destination)
+        if skip_provider == "google" and only_provider == "google":
+            raise ValueError("travel_time: cannot both skip and require Google")
+        if skip_provider == "google" or only_provider == "tomtom":
+            return self._tomtom_travel_time(origin, destination, on_quota)
 
         try:
             return self._google_travel_time(origin, destination)
         except (MapsError, urllib.error.URLError) as google_err:
-            if on_google_quota is not None and (
-                (isinstance(google_err, MapsError) and google_err.status == "OVER_QUERY_LIMIT")
-                or (isinstance(google_err, urllib.error.HTTPError) and google_err.code == 429)
-            ):
-                on_google_quota()
-            if self._tomtom is None:
+            _report_quota("google", google_err, on_quota, on_google_quota=on_google_quota)
+            if self._tomtom is None or only_provider == "google":
                 raise
             try:
-                return self._tomtom.travel_time(origin, destination)
+                return self._tomtom_travel_time(origin, destination, on_quota)
             except (MapsError, urllib.error.URLError) as tomtom_err:
                 raise MapsError(
                     "ALL_PROVIDERS_FAILED",
@@ -366,6 +389,17 @@ class MapsClient:
                         for err in (google_err, tomtom_err)
                     ),
                 ) from tomtom_err
+
+    def _tomtom_travel_time(
+        self, origin: str, destination: str, on_quota: Callable[[MapsProvider], None] | None
+    ) -> TravelTime:
+        if self._tomtom is None:
+            raise MapsError("NO_BACKUP", "TomTom backup is not configured")
+        try:
+            return self._tomtom.travel_time(origin, destination)
+        except (MapsError, urllib.error.URLError) as error:
+            _report_quota("tomtom", error, on_quota)
+            raise
 
     def _google_travel_time(self, origin: str, destination: str) -> TravelTime:
         """Query the Google Distance Matrix API for a single pair.

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import urllib.error
 from datetime import UTC, datetime, timedelta
+from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -28,7 +29,8 @@ sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
 import precheck  # noqa: E402
 
 # Insert the shipped bundle path before importing its delivery module.
-from notification_delivery import notification_store  # noqa: E402
+from maps_client import MapsClient, TomTomClient, TravelTime  # noqa: E402
+from notification_delivery import DeliveryBusy, notification_store  # noqa: E402
 from operator_tz import OperatorTz  # noqa: E402
 from state import (  # noqa: E402
     CURRENT_LOCATION_FILE,
@@ -3382,8 +3384,9 @@ def test_earlier_effective_departure_tightens_scheduled_poll_cadence(
         assert get_flight.call_count == 3
 
 
+@pytest.mark.parametrize("unsafe_quota_store", [False, True])
 def test_actual_delay_moves_leave_warning_and_pending_retry_does_not_query_maps(
-    state_root: Path, monkeypatch
+    state_root: Path, monkeypatch, unsafe_quota_store
 ):
     _seed_leave_by_flight(
         last_snapshot={**_scheduled_snapshot(), "computed_status": "check_in_open"},
@@ -3421,6 +3424,11 @@ def test_actual_delay_moves_leave_warning_and_pending_retry_does_not_query_maps(
             "send_failed": [first[0]["notification_id"]],
         }
         send.assert_not_called()
+        quota_file = state_root / "maps-quota.json"
+        quota_data = b'{"schema_version":1,"flights":{}}'
+        if unsafe_quota_store:
+            quota_file.write_bytes(quota_data)
+            quota_file.chmod(0o666)
         assert poll(leave_by + timedelta(minutes=2)) == []
         assert poll(leave_by + timedelta(minutes=4)) == []
         retry_at = leave_by + timedelta(minutes=5)
@@ -3435,6 +3443,9 @@ def test_actual_delay_moves_leave_warning_and_pending_retry_does_not_query_maps(
         assert poll(leave_by + timedelta(minutes=7)) == []
         assert maps.travel_time.call_count == 2
         assert byair.get_flight.call_count == 7
+        if unsafe_quota_store:
+            assert quota_file.read_bytes() == quota_data
+            assert quota_file.stat().st_mode & 0o777 == 0o666
 
 
 @pytest.mark.parametrize("changed", ["gps", "destination", "scheduled", "live_departure"])
@@ -3495,3 +3506,149 @@ def test_failed_early_refresh_retries_on_the_next_flight_poll(state_root: Path, 
         precheck._run_cycle(now_utc=first + timedelta(minutes=32))
         assert maps.travel_time.call_count == 3
         assert "traffic_recheck" in must(read_flight_state(12345))
+
+
+@pytest.mark.parametrize(
+    ("raw", "mode", "diagnostic"),
+    [
+        ('{"schema_version":2,"flights":{}}', 0o600, "Restore a readable schema-1 quota file"),
+        ('{"schema_version":1,"flights":{}}', 0o666, "Expected quota file mode 0600"),
+    ],
+)
+def test_bad_quota_store_blocks_maps_but_keeps_flight_polling(
+    state_root, monkeypatch, capsys, raw, mode, diagnostic
+):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T15:40:00Z")
+    quota_file = state_root / "maps-quota.json"
+    quota_file.write_text(raw)
+    quota_file.chmod(mode)
+    maps_factory = MagicMock(return_value=None)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", maps_factory)
+    now = datetime(2026, 5, 18, 15, 54, tzinfo=UTC)
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+        precheck._run_cycle(now_utc=now)
+        client.return_value.get_flight.assert_called_once_with(flight_id=12345)
+    maps_factory.assert_not_called()
+    state = must(read_flight_state(12345))
+    assert datetime.fromisoformat(state["last_polled_at"]) == now
+    assert state["schema_version"] == 9
+    assert quota_file.read_text() == raw
+    warning = capsys.readouterr().err
+    assert "Maps unavailable" in warning
+    assert diagnostic in warning
+
+
+def test_offset_departure_caps_utc_quota_deadline_and_preserves_fallback_notice(
+    state_root, monkeypatch
+):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T15:40:00Z")
+    monkeypatch.setattr(precheck, "resolve_effective_home", lambda address, **kwargs: address)
+    now = datetime(2026, 5, 18, 15, 54, tzinfo=UTC)
+    backup = TomTomClient("fixture")
+    maps = MapsClient("fixture", tomtom=backup)
+    google = MagicMock(side_effect=precheck.MapsError("OVER_QUERY_LIMIT", "fixture quota"))
+    tomtom = MagicMock(return_value=TravelTime(600, 600, 1.0, 10000, "origin", "airport", "tomtom"))
+    monkeypatch.setattr(maps, "_google_travel_time", google)
+    monkeypatch.setattr(backup, "travel_time", tomtom)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = _bna_flight(
+            computed_status="check_in_open", dep_time="2026-05-18T10:19:00-06:00"
+        )
+        events = precheck._run_cycle(now_utc=now)
+
+    google.assert_called_once()
+    tomtom.assert_called_once()
+    (notice,) = [item["event"] for item in events if item["event"]["reason"] == "time_to_leave"]
+    assert datetime.fromisoformat(notice["leave_by"]) == now
+    assert notice["missed"] is False
+    data = json.loads((state_root / "maps-quota.json").read_bytes())
+    assert data["flights"]["12345"]["deadlines"] == {"google": "2026-05-18T16:04:00+00:00"}
+
+
+def test_google_quota_survives_tomtom_success_and_next_cycle(state_root, monkeypatch):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T15:40:00Z")
+    first = datetime(2026, 5, 18, 15, 54, tzinfo=UTC)
+    calls: list[str] = []
+    raw = _bna_flight(computed_status="check_in_open")
+
+    def google(*_):
+        calls.append("google")
+        raise precheck.MapsError("OVER_QUERY_LIMIT", "fixture quota")
+
+    def tomtom(*_):
+        # The same lock excludes another cycle throughout dispatch and persistence.
+        with pytest.raises(DeliveryBusy), notification_store(now_utc=first):
+            pytest.fail("Precheck did not hold notifications.lock")
+        calls.append("tomtom")
+        return TravelTime(1800, 1800, 1.0, 10000, "origin", "airport", "tomtom")
+
+    def make_maps():
+        backup = TomTomClient("fixture")
+        monkeypatch.setattr(backup, "travel_time", tomtom)
+        client = MapsClient("fixture", tomtom=backup)
+        monkeypatch.setattr(client, "_google_travel_time", google)
+        return client
+
+    monkeypatch.setattr(precheck, "_maybe_maps_client", make_maps)
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = raw
+        precheck._run_cycle(now_utc=first)
+        quota_file = state_root / "maps-quota.json"
+        data = json.loads(quota_file.read_bytes())
+        assert data["flights"]["12345"]["deadlines"] == {
+            "google": (first + timedelta(minutes=30)).isoformat()
+        }
+        assert "traffic_recheck" not in must(read_flight_state(12345))
+        precheck._run_cycle(now_utc=first + timedelta(minutes=2))
+        assert calls == ["google", "tomtom", "tomtom"]
+        assert json.loads(quota_file.read_bytes()) == data
+        raw["depAirport"]["name"] = "Changed airport"
+        precheck._run_cycle(now_utc=first + timedelta(minutes=4))
+        assert calls == ["google", "tomtom", "tomtom", "google", "tomtom"]
+        updated = json.loads(quota_file.read_bytes())
+        assert updated["flights"]["12345"]["signature"] != data["flights"]["12345"]["signature"]
+
+
+def test_both_cooling_probes_once_per_poll_and_timeout_does_not_extend(state_root, monkeypatch):
+    _seed_leave_by_flight(last_polled_at="2026-05-18T15:40:00Z")
+    first = datetime(2026, 5, 18, 15, 54, tzinfo=UTC)
+    backup = TomTomClient("fixture")
+    maps = MapsClient("fixture", tomtom=backup)
+    google = MagicMock(
+        side_effect=[
+            precheck.MapsError("OVER_QUERY_LIMIT", "fixture quota"),
+            urllib.error.URLError(TimeoutError()),
+        ]
+    )
+    tomtom = MagicMock(
+        side_effect=[
+            urllib.error.HTTPError("https://fixture.invalid", 429, "rate limited", Message(), None),
+            TravelTime(1800, 1800, 1.0, 10000, "origin", "airport", "tomtom"),
+        ]
+    )
+    monkeypatch.setattr(maps, "_google_travel_time", google)
+    monkeypatch.setattr(backup, "travel_time", tomtom)
+    monkeypatch.setattr(precheck, "_maybe_maps_client", lambda: maps)
+    path = state_root / "maps-quota.json"
+
+    def row():
+        return json.loads(path.read_bytes())["flights"]["12345"]
+
+    with patch("precheck.ByAirClient.from_env") as client:
+        client.return_value.get_flight.return_value = _bna_flight(computed_status="check_in_open")
+        precheck._run_cycle(now_utc=first)
+        expiry = (first + timedelta(minutes=30)).isoformat()
+        assert row()["deadlines"] == {"google": expiry, "tomtom": expiry}
+        assert (google.call_count, tomtom.call_count) == (1, 1)
+
+        precheck._run_cycle(now_utc=first + timedelta(minutes=2))
+        assert (google.call_count, tomtom.call_count) == (2, 1)
+        assert row()["deadlines"] == {"google": expiry, "tomtom": expiry}
+        assert row()["hint"] == {"kind": "failed_probe", "provider": "google"}
+
+        precheck._run_cycle(now_utc=first + timedelta(minutes=4))
+        assert (google.call_count, tomtom.call_count) == (2, 2)
+        assert row()["deadlines"] == {"google": expiry}

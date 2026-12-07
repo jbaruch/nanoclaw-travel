@@ -353,6 +353,55 @@ before enabling any schema-10 writer, including owner reads that migrate files
 on disk. Files migrate independently, so keep dual acceptance until no schema-9
 index or flight records remain. Config stays at schema 9 throughout.
 
+## `maps-quota.json` — provider cooldowns
+
+Flight Assist precheck alone reads and writes this optional file while holding
+its existing `notifications.lock`. It uses a private (owner read/write) temporary
+file and atomic replacement. On load, the opened file must be regular, owned by
+precheck's effective UID, and have mode `0600`. A quota observation commits
+independently of a per-flight snapshot write. No other reader or writer uses
+this file, and it does not change the flight, index, config, or
+`traffic_recheck` formats.
+
+```json
+{
+  "schema_version": 1,
+  "flights": {
+    "12345": {
+      "signature": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "deadlines": {"google": "2026-05-18T16:00:00+00:00"}
+    }
+  }
+}
+```
+
+The file is limited to 768 KiB and 2,048 flight rows. Keys inside `flights` are
+canonical positive decimal flight IDs of at most 20 digits. Each row requires
+the existing lowercase SHA-256 route signature and one or both provider
+deadlines (`google`, `tomtom`) as UTC RFC 3339 timestamps. It may include
+`hint`, an object with exactly `kind` (`quota_refusal` or `failed_probe`) and
+`provider` (a provider with a deadline in that row). Unknown fields and
+duplicate keys are rejected. The file contains no routing strings, estimates,
+provider responses, or notice state.
+
+Only explicit provider quota replies create or extend deadlines, by at most
+30 minutes and no later than the flight's latest leave-by. Only a matching route
+can use a deadline. Precheck prunes expired deadlines and inactive flight IDs.
+It prefers an available provider. When all configured providers are cooling,
+it probes at most one on an otherwise eligible poll, favoring the alternate
+after a failed probe, then the earliest expiry, then the alternate after the
+last quota refusal. A timeout never extends a hold. A successful probe clears
+its provider's hold. Leave-by decisions still require a fresh estimate.
+
+This file takes the gate-store exception of `coding-policy: stateful-artifacts`
+because a live row can prevent a provider dispatch. Absence means no prior
+quota state. Present malformed, unreadable, or unsupported state is not treated
+as empty. Precheck reports how to restore the file and withholds Maps decisions
+without stopping flight polling or unrelated and pending notices. A failed
+save leaves the previous record in place and withholds new Maps decisions for
+the rest of the cycle. Schema 1 has no supported older version to migrate on
+read. A rollback to the earlier v9 precheck ignores the file.
+
 ## Atomic Writes
 
 Every `write_*` helper uses write-to-tmp + `os.replace` in the same directory so a kill mid-write doesn't leave a half-written file. Cross-device renames are not atomic — the state dir must live on a single filesystem.
