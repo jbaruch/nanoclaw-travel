@@ -62,6 +62,9 @@ from types import ModuleType
 # 5-min cadence so the gate doesn't pin-fire every cycle.
 _IMMINENT_FLIGHT_WINDOW = timedelta(hours=24)
 _STALE_STATE_THRESHOLD = timedelta(hours=6)
+# v10 changed only optional routing metadata. The index and departure
+# fields needed by this gate have the same shape in v9 and v10.
+_COMPATIBLE_STATE_VERSIONS = (9,)
 
 # The agent-runner hard-kills this precheck at the budget the skill
 # declares for itself — `precheck_timeout_ms: 120000` in SKILL.md — and
@@ -153,25 +156,17 @@ def _should_sync_now(state_module: ModuleType, *, now: datetime) -> tuple[bool, 
     field. Reasons are stable enough for log-grep but not parsed by
     consumers.
 
-    Uses the non-owner snapshot readers per `coding-policy:
-    stateful-artifacts` — schema_version mismatch is treated as "no
-    usable prior state" and never triggers an owner-side rewrite.
+    The snapshot readers validate v9 and current records independently,
+    so a refreshed index can still reference unchanged v9 flights.
+    Unsupported versions give no usable prior state. Corruption still
+    propagates to the outer boundary. Reads never migrate or write.
     """
-    # Cold start — no state file yet, OR an old-schema file the owner
-    # hasn't yet migrated. Both shapes resolve to "no usable prior
-    # state" via the snapshot reader; we sync so the index gets
-    # populated (and the owner sync_tripit.py call will rewrite it at
-    # the latest schema).
-    try:
-        flight_ids = state_module.read_active_flights_snapshot()
-    except state_module.StateError:
-        # Corrupt state file — propagate to the outer-boundary handler;
-        # this is a real fault that needs operator attention, not a
-        # gate-skip case.
-        raise
+    flight_ids = state_module.read_active_flights_snapshot(
+        compatible_versions=_COMPATIBLE_STATE_VERSIONS
+    )
 
     if not flight_ids:
-        # State file missing, empty, or old-schema. Use the mtime check
+        # State file missing, empty, or unsupported. Use the mtime check
         # to decide whether to poll: a present-but-empty file with
         # recent mtime means the last sync confirmed zero tracked
         # flights; an absent or stale file means we should sync now.
@@ -182,10 +177,11 @@ def _should_sync_now(state_module: ModuleType, *, now: datetime) -> tuple[bool, 
     # the number of tracked flights (typically <10).
     threshold = now + _IMMINENT_FLIGHT_WINDOW
     for fid in flight_ids:
-        flight_state = state_module.read_flight_state_snapshot(fid)
+        flight_state = state_module.read_flight_state_snapshot(
+            fid, compatible_versions=_COMPATIBLE_STATE_VERSIONS
+        )
         if flight_state is None:
-            # No usable per-flight state (file missing or old schema).
-            # Fall through. Only an ordinary owner write refreshes the record.
+            # No usable per-flight state (file missing or unsupported schema).
             continue
         dep_str = flight_state.get("scheduled_dep_time")
         if not dep_str:

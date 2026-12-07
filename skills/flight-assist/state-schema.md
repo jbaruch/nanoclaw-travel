@@ -6,7 +6,8 @@ Documents the on-disk state files the flight-assist plugin reads and writes. Per
 
 `flight-assist` is the sole owner of schema changes. The owner and its co-shipped
 Drive sweep use the owner's validated flight and index views, which normalize
-legacy files in memory. The sync-tripit gate uses exact-version snapshot readers.
+legacy files in memory. The sync-tripit gate accepts v9 and v10 snapshots without
+normalizing them.
 The Host airport-parking reader uses its own read-only contract below.
 
 ## State Directory
@@ -367,11 +368,12 @@ These reads do not write, and unsupported or malformed input still fails the
 sweep rather than dropping flights from the plan.
 
 The sync-tripit gate uses `read_active_flights_snapshot()` and
-`read_flight_state_snapshot(flight_id)`. For any integer version other than
-`STATE_SCHEMA_VERSION`, each returns no usable prior state (`[]` or `None`)
-without invoking `_migrate` or writing. The gate retains its bounded mtime
-check. Corrupt JSON, a missing/non-integer version, or a missing required field
-at the current schema still raises `StateError`.
+`read_flight_state_snapshot(flight_id)`, opting into v9 in addition to the
+default v10. The readers validate the index and each flight independently,
+without invoking `_migrate` or writing. Unsupported integer versions still
+return no usable prior state (`[]` or `None`), and the gate retains its
+bounded mtime fallback. Corrupt JSON, a missing/non-integer version, or a
+missing required field at an accepted version still raises `StateError`.
 
 Migrations chain through every intermediate version in a single read. The
 historical steps below describe shape transitions. They no longer imply a

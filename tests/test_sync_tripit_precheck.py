@@ -177,17 +177,43 @@ def test_should_sync_malformed_dep_time_is_skipped_not_crashed(state_root):
     assert should is False
 
 
-@pytest.mark.parametrize("legacy_version", [1, 8, 9])
-def test_should_sync_does_not_migrate_old_active_flights(state_root, legacy_version):
-    """Non-owner reader contract per coding-policy: stateful-artifacts.
+@pytest.mark.parametrize("index_version", [9, 10], ids=["v9-v9", "v10-v9"])
+@pytest.mark.parametrize(
+    ("departure_hours", "expected"),
+    [(2, (True, "imminent_flight_123")), (48, (False, "no_imminent_flights_recent_sync"))],
+    ids=["imminent", "not-imminent"],
+)
+def test_should_sync_reads_v9_flight_with_recent_index_without_writing(
+    state_root, index_version, departure_hours, expected
+):
+    now = datetime(2026, 5, 22, 12, tzinfo=UTC)
+    state_root.mkdir(parents=True)
+    active_path = state_root / ACTIVE_FLIGHTS_FILE
+    flight_path = state_root / "flight-123.json"
+    active_path.write_text(
+        json.dumps({"schema_version": index_version, "flight_ids": [123]}), encoding="utf-8"
+    )
+    flight = _flight_state(123, dep_time=now + timedelta(hours=departure_hours))
+    flight_path.write_text(json.dumps({"schema_version": 9, **flight}), encoding="utf-8")
 
-    sync-tripit is a reader of flight-assist's state; it MUST NOT
-    trigger schema migrations. Its gate must leave an older on-disk
-    active-flights.json's bytes and mtime untouched.
-    """
+    recent = (now - timedelta(minutes=1)).timestamp()
+    before = {}
+    for path in (active_path, flight_path):
+        os.utime(path, (recent, recent))
+        before[path] = (path.read_bytes(), path.stat().st_mtime_ns)
+
+    # Call only the local gate, never main()'s provider subprocess.
+    assert precheck._should_sync_now(state_module, now=now) == expected
+    for path, original in before.items():
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+
+@pytest.mark.parametrize("unsupported_version", [1, 8, 11])
+def test_should_sync_unsupported_index_keeps_recent_mtime_fallback(state_root, unsupported_version):
+    """Versions outside the gate's supported window retain the bounded mtime fallback."""
     state_root.mkdir(parents=True, exist_ok=True)
     active_path = state_root / ACTIVE_FLIGHTS_FILE
-    legacy_payload = {"schema_version": legacy_version, "flight_ids": [999]}
+    legacy_payload = {"schema_version": unsupported_version, "flight_ids": [999]}
     active_path.write_text(json.dumps(legacy_payload))
     # Backdate mtime so a touch by the precheck would be detectable
     # against a freshly-stat'd "now" — gives the assert real signal.
@@ -199,11 +225,8 @@ def test_should_sync_does_not_migrate_old_active_flights(state_root, legacy_vers
     now = datetime.now(UTC)
     should, reason = precheck._should_sync_now(state_module, now=now)
 
-    # Old schema is "no usable prior state" → falls through to the
-    # mtime check, which sees a 60s-old file (well under the 6h stale
-    # threshold) and returns no_imminent_flights_recent_sync. The
-    # actual gate decision doesn't matter for this test; what matters
-    # is that the file is unchanged.
+    # A supported flight would be imminent if the gate accepted the index.
+    write_flight_state(_flight_state(999, dep_time=now + timedelta(hours=2)))
     assert should is False
     assert reason == "no_imminent_flights_recent_sync"
     assert active_path.stat().st_mtime_ns == before_mtime
@@ -221,6 +244,31 @@ def _capture_stdout(monkeypatch):
     buf = io.StringIO()
     monkeypatch.setattr(sys, "stdout", buf)
     return buf
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload", "error"),
+    [
+        (ACTIVE_FLIGHTS_FILE, {"schema_version": 9, "flight_ids": ["123"]}, "flight_ids[0]"),
+        ("flight-123.json", {"schema_version": 9, "flight_id": 123}, "missing required field"),
+    ],
+    ids=["invalid-index", "invalid-flight"],
+)
+def test_main_invalid_v9_state_surfaces_error(state_root, capsys, filename, payload, error):
+    write_active_flights([123])
+    (state_root / filename).write_text(json.dumps(payload), encoding="utf-8")
+
+    with patch("sync_tripit_precheck.subprocess.run") as mock_run:
+        assert precheck.main() == 0
+
+    mock_run.assert_not_called()
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "wake_agent": False,
+        "data": {"reason": "precheck_internal_error"},
+    }
+    assert "StateError" in captured.err
+    assert error in captured.err
 
 
 def test_main_emits_wake_false_on_no_sync_gate(state_root, monkeypatch):
