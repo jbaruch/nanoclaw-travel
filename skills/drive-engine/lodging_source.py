@@ -74,6 +74,7 @@ from drive_decision import (  # noqa: E402
 )
 from lodging import CHECK_IN, CHECK_OUT, hotel_name, lodging_role  # noqa: E402
 from reconcile import DesiredBlock, HeldLeg, RouteAdmission  # noqa: E402
+from route_cache import route_when  # noqa: E402
 from trip_key import trip_key  # noqa: E402
 from trip_origin import parse_schedule_time  # noqa: E402
 
@@ -954,7 +955,9 @@ def lodging_desired_blocks(
                     else None
                 )
                 if return_drive is None:
-                    return_drive = route(trip.address, home_address)
+                    return_drive = route_when(
+                        route, trip.address, home_address, _lodging_return_anchor(trip, ctx)
+                    )
                 if return_drive is None:
                     reason = f"lodging {trip.key}: lodging→home route failed"
                     hold(trip, KIND_RETURN, _return_anchor(trip, ctx), reason)

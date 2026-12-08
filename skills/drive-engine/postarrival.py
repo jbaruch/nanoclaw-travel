@@ -25,6 +25,7 @@ from meeting_source import (  # noqa: E402
     OVERLAP_NOTICE_KIND,
 )
 from reconcile import DesiredBlock, HeldLeg  # noqa: E402
+from route_cache import route_when  # noqa: E402
 from scan import DEFAULT_TIGHT_GAP_SECONDS, same_place  # noqa: E402
 
 # Matches engine.MAX_AIRPORT_DRIVE: a longer airport-to-venue is not a real drive.
@@ -540,7 +541,11 @@ def _apply_handoff(
     return_dest = lodging if lodging is not None else fallback_lookup(guard.ready_at)
     need_return = not meeting.return_suppressed
     # A required return determines whether the arrival can hand off to the meeting.
-    ret_drive = route(venue, return_dest) if need_return and return_dest is not None else None
+    ret_drive = (
+        route_when(route, venue, return_dest, guard.ready_at)
+        if need_return and return_dest is not None
+        else None
+    )
     if need_return and (ret_drive is None or return_dest is None):
         diagnostics.append(f"postarrival {meeting.identity}: venue-to-lodging route failed")
         return _drop_meeting(desired, unsafe, meeting.identity), diagnostics

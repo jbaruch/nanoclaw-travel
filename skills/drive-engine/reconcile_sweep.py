@@ -355,7 +355,7 @@ def make_route(
         if key in memo and (not live or key in asked):
             return memo[key]
         kept = persisted.get(key) if persisted is not None and now is not None else None
-        if not live and kept is not None and now - kept.fetched_at < ROUTE_TTL:
+        if not live and kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
             if distances is not None and kept.km is not None:
                 distances[key] = kept.km
             memo[key] = timedelta(seconds=kept.seconds)

@@ -96,3 +96,10 @@ def test_store_drops_entries_past_the_ttl(state):
     sweep(Maps(), NOW)(*PAIR)
     route_cache.store_routes(load_routes(), now=NOW + timedelta(hours=25))
     assert json.loads((state / "route-cache.json").read_text())["routes"] == []
+
+
+def test_entry_dated_in_the_future_is_not_fresh():
+    sweep(Maps(), NOW + timedelta(hours=1))(*PAIR)
+    later = Maps()
+    sweep(later, NOW)(*PAIR)
+    assert later.calls == [PAIR]

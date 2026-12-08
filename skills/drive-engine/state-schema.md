@@ -74,7 +74,7 @@ Cross-sweep cache of drive durations keyed by directed `(origin, destination)`. 
 }
 ```
 
-- A route younger than `ROUTE_TTL` (24 h) is reused unless the drive starts within `LIVE_ROUTE_HORIZON` (3 h), which is routed live once per sweep. Callers that do not know when a drive happens (classification, lodging membership) take the cached answer.
+- A route younger than `ROUTE_TTL` (24 h) is reused unless the drive starts within `LIVE_ROUTE_HORIZON` (3 h), which is routed live once per sweep. Every leg that builds a Calendar drive block passes its time; only callers that do not know when a drive happens (trip classification, lodging membership, EV distance lookups) take the cached answer. An entry dated in the future is not fresh.
 - Only successful provider answers are stored, so a quota refusal or failure is retried by the next sweep. Entries past the TTL are dropped on write.
 - **Hint, not authority**: a missing, unreadable or other-versioned file reads as empty and the sweep routes live; malformed entries are dropped. A write failure is reported on stderr and the sweep continues.
 
