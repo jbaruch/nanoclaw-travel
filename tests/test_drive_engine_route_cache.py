@@ -1,0 +1,98 @@
+"""Cross-sweep route cache (#437): reuse distant drives, route near-term live."""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
+sys.path.insert(0, str(REPO_ROOT / "skills" / "flight-assist"))
+sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
+
+import pytest  # noqa: E402
+import route_cache  # noqa: E402
+from maps_client import MapsError, TravelTime  # noqa: E402
+from reconcile_sweep import make_route  # noqa: E402
+from route_cache import load_routes, route_when  # noqa: E402
+
+pytestmark = pytest.mark.route_cache
+
+NOW = datetime(2026, 12, 8, 12, tzinfo=UTC)
+PAIR = ("12 Example St", "BNA")
+
+
+class Maps:
+    def __init__(self, seconds: int = 1800, fail: bool = False):
+        self.calls: list[tuple[str, str]] = []
+        self.seconds = seconds
+        self.fail = fail
+
+    def travel_time(self, origin, destination, **_):
+        self.calls.append((origin, destination))
+        if self.fail:
+            raise MapsError("OVER_QUERY_LIMIT", "quota")
+        return TravelTime(self.seconds, None, 1, 25000, origin, destination, "google")
+
+
+@pytest.fixture(autouse=True)
+def state(monkeypatch, tmp_path):
+    monkeypatch.setenv("DRIVE_PLANNER_STATE_DIR", str(tmp_path))
+    return tmp_path
+
+
+def sweep(maps: Maps, now: datetime, distances: dict | None = None):
+    return make_route(maps, persisted=load_routes(), now=now, distances=distances)
+
+
+def test_distant_drive_is_reused_by_later_sweeps_within_the_ttl():
+    first = Maps()
+    assert sweep(first, NOW)(*PAIR) == timedelta(minutes=30)
+    later = Maps(seconds=5400)
+    distances: dict = {}
+    route = sweep(later, NOW + timedelta(hours=23), distances)
+    assert route_when(route, *PAIR, NOW + timedelta(days=10)) == timedelta(minutes=30)
+    assert later.calls == []
+    assert distances == {PAIR: 25.0}
+
+
+def test_near_term_drive_is_routed_live_once_per_sweep():
+    sweep(Maps(), NOW)(*PAIR)
+    later = Maps(seconds=2700)
+    route = sweep(later, NOW + timedelta(minutes=30))
+    soon = NOW + timedelta(hours=2)
+    assert route_when(route, *PAIR, soon) == timedelta(minutes=45)
+    assert route_when(route, *PAIR, soon) == timedelta(minutes=45)
+    assert route(*PAIR) == timedelta(minutes=45)
+    assert later.calls == [PAIR]
+
+
+def test_expired_entry_is_routed_again():
+    sweep(Maps(), NOW)(*PAIR)
+    later = Maps(seconds=2400)
+    assert sweep(later, NOW + timedelta(hours=25))(*PAIR) == timedelta(minutes=40)
+    assert later.calls == [PAIR]
+
+
+def test_failure_is_not_kept_across_sweeps():
+    assert sweep(Maps(fail=True), NOW)(*PAIR) is None
+    later = Maps()
+    assert sweep(later, NOW + timedelta(minutes=30))(*PAIR) == timedelta(minutes=30)
+    assert later.calls == [PAIR]
+
+
+def test_unreadable_or_unsupported_file_routes_live(state, capsys):
+    path = state / "route-cache.json"
+    path.write_text("{not json", encoding="utf-8")
+    assert load_routes() == {}
+    path.write_text(json.dumps({"schema_version": 99, "routes": []}), encoding="utf-8")
+    assert load_routes() == {}
+    assert "route cache" in capsys.readouterr().err
+
+
+def test_store_drops_entries_past_the_ttl(state):
+    sweep(Maps(), NOW)(*PAIR)
+    route_cache.store_routes(load_routes(), now=NOW + timedelta(hours=25))
+    assert json.loads((state / "route-cache.json").read_text())["routes"] == []

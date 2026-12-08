@@ -81,6 +81,7 @@ from reconcile import (  # noqa: E402
     ReconcilePlan,
     plan_reconcile,
 )
+from route_cache import route_when  # noqa: E402
 from scan import DEFAULT_TIGHT_GAP_SECONDS, same_place  # noqa: E402
 from suppression import is_trivial_leg  # noqa: E402
 
@@ -207,7 +208,7 @@ def _build_departure(
         return None, None, False
     if planned.address is None or planned.source == TRIP_LOCATION:
         return None, f"departure {leg_identity(leg)}: no origin (position_at unresolved)", True
-    approx = route(planned.address, dest_point)
+    approx = route_when(route, planned.address, dest_point, anchor)
     if approx is None or approx < timedelta(0):
         return None, f"departure {leg_identity(leg)}: origin route failed", True
     leave_by = anchor - approx
@@ -223,7 +224,7 @@ def _build_departure(
     )
     origin = resolved.address or planned.address
     route_key = (origin, dest_point)
-    drive = route(*route_key)
+    drive = route_when(route, *route_key, anchor)
     if drive is None or drive < timedelta(0):
         return None, f"departure {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
@@ -284,7 +285,7 @@ def _build_arrival(
     if destination is None:
         return None, f"arrival {leg_identity(leg)}: no destination (position_at unresolved)", True
     route_key = (origin_point, destination)
-    drive = route(*route_key)
+    drive = route_when(route, *route_key, anchor)
     if drive is None:
         return None, f"arrival {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
@@ -494,7 +495,7 @@ def _build_transfer(
         _airport_point(leg.origin_airport, airport_info),
         _airport_point(leg.dest_airport, airport_info),
     )
-    drive = route(*route_key)
+    drive = route_when(route, *route_key, leg.window_start)
     if drive is None:
         return None, f"transfer {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
