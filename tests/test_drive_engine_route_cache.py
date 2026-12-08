@@ -62,7 +62,7 @@ def test_near_term_drive_is_routed_live_once_per_sweep():
     sweep(Maps(), NOW)(*PAIR)
     later = Maps(seconds=2700)
     route = sweep(later, NOW + timedelta(minutes=30))
-    soon = NOW + timedelta(hours=2)
+    soon = NOW + timedelta(hours=2)  # a 30-min drive arriving then starts in 1.5 h
     assert route_when(route, *PAIR, soon) == timedelta(minutes=45)
     assert route_when(route, *PAIR, soon) == timedelta(minutes=45)
     assert route(*PAIR) == timedelta(minutes=45)
@@ -103,3 +103,17 @@ def test_entry_dated_in_the_future_is_not_fresh():
     later = Maps()
     sweep(later, NOW)(*PAIR)
     assert later.calls == [PAIR]
+
+
+def test_arrival_time_is_measured_from_the_drive_start():
+    sweep(Maps(seconds=7200), NOW)(*PAIR)
+    later = Maps(seconds=7200)
+    route = sweep(later, NOW + timedelta(minutes=30))
+    # A two-hour drive arriving in 3.5 h starts in 1.5 h, inside the horizon.
+    route_when(route, *PAIR, NOW + timedelta(hours=4))
+    assert later.calls == [PAIR]
+
+
+def test_invalid_utf8_cache_routes_live(state):
+    (state / "route-cache.json").write_bytes(b"\xff\xfe not utf-8")
+    assert load_routes() == {}

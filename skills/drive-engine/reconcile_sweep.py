@@ -311,11 +311,6 @@ def _no_meeting_drives(
     return True
 
 
-# A drive starting within this horizon is routed live: current traffic matters
-# there, and nowhere else since Google is asked with `departure_time=now` (#437).
-LIVE_ROUTE_HORIZON = timedelta(hours=3)
-
-
 def make_route(
     maps,
     *,
@@ -342,7 +337,7 @@ def make_route(
     as None) rather than stalling the sweep.
     """
     from maps_client import MapsError
-    from route_cache import ROUTE_TTL, CachedRoute, store_routes
+    from route_cache import LIVE_ROUTE_HORIZON, ROUTE_TTL, CachedRoute, store_routes
 
     memo: dict[tuple[str, str], timedelta | None] = {} if cache is None else cache
     # Pairs the provider was asked about this sweep, so a near-term call never
@@ -351,10 +346,14 @@ def make_route(
 
     def route_at(origin: str, destination: str, at: datetime | None) -> timedelta | None:
         key = (origin, destination)
-        live = at is not None and now is not None and at - now <= LIVE_ROUTE_HORIZON
+        kept = persisted.get(key) if persisted is not None and now is not None else None
+        # `at` may be an arrival; measure the horizon from when the drive starts.
+        start = None if at is None or kept is None else at - timedelta(seconds=kept.seconds)
+        live = (
+            at is not None and now is not None and min(at, start or at) - now <= LIVE_ROUTE_HORIZON
+        )
         if key in memo and (not live or key in asked):
             return memo[key]
-        kept = persisted.get(key) if persisted is not None and now is not None else None
         if not live and kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
             if distances is not None and kept.km is not None:
                 distances[key] = kept.km
@@ -1979,7 +1978,7 @@ def _run_sweep() -> dict:
     # not a routing deadline (#211).
     route_distances: dict[tuple[str, str], float] = {}
     route_cache: dict[tuple[str, str], timedelta | None] = {}
-    from route_cache import load_routes
+    from route_cache import load_routes, route_when
 
     route = make_route(
         maps,
@@ -1997,11 +1996,16 @@ def _run_sweep() -> dict:
         membership_unknown = True
         return True
 
-    def classification_route(origin: str, destination: str) -> timedelta | None:
-        drive = route(origin, destination)
+    def classification_route_at(
+        origin: str, destination: str, at: datetime | None
+    ) -> timedelta | None:
+        drive = route_when(route, origin, destination, at)
         if drive is None:
             flag_missing_classification((origin, destination))
         return drive
+
+    # Callers with a drive time still reach the live path through `.at` (#437).
+    classification_route = _Router(classification_route_at)
 
     # --- flight sources: byAir records + TripIt segments (R2 union) ---
     records = []

@@ -2,7 +2,7 @@
 
 ## 0.3.45 — 2026-12-08
 
-- Keep Drive Engine route durations across sweeps for 24 hours and ask Google again only for new pairs, expired entries, or drives starting within three hours, so the daily Distance Matrix quota is no longer spent re-asking about distant drives every 30 minutes (#437).
+- Keep Drive Engine route durations across sweeps for 24 hours and ask Google again only for new pairs, expired entries, or drives starting within two hours, so the daily Distance Matrix quota is no longer spent re-asking about distant drives every 30 minutes (#437).
 
 ## 0.3.44 — 2026-12-07
 

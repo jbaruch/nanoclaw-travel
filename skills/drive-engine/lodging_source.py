@@ -74,7 +74,7 @@ from drive_decision import (  # noqa: E402
 )
 from lodging import CHECK_IN, CHECK_OUT, hotel_name, lodging_role  # noqa: E402
 from reconcile import DesiredBlock, HeldLeg, RouteAdmission  # noqa: E402
-from route_cache import route_when  # noqa: E402
+from route_cache import LIVE_ROUTE_HORIZON, route_when  # noqa: E402
 from trip_key import trip_key  # noqa: E402
 from trip_origin import parse_schedule_time  # noqa: E402
 
@@ -877,7 +877,7 @@ def lodging_desired_blocks(
                     else None
                 )
                 if direct_out is None:
-                    direct_out = route_for_absorption(home_address, out.venue)
+                    direct_out = route_when(route_for_absorption, home_address, out.venue, out.end)
             if out is not None and direct_out is None:
                 skipped.append(
                     f"lodging {trip.key} outbound: home→{out.label} route failed — "
@@ -895,7 +895,16 @@ def lodging_desired_blocks(
                 )
                 absorbs = out.key
             else:
-                outbound = _outbound_block(trip, ctx, outbound_drive, home_address)
+                anchor = _outbound_anchor(trip, ctx)
+                # Refresh only a near-term drive; a distant one keeps its span (#437).
+                timed = (
+                    route_when(route_for_absorption, home_address, trip.address, anchor)
+                    if anchor - now <= LIVE_ROUTE_HORIZON
+                    else None
+                )
+                outbound = _outbound_block(
+                    trip, ctx, timed if timed is not None else outbound_drive, home_address
+                )
                 absorbs = None
             if outbound.anchor >= now:
                 trip_blocks.append(outbound)
@@ -925,7 +934,9 @@ def lodging_desired_blocks(
                     else None
                 )
                 if direct_home is None:
-                    direct_home = route_for_absorption(released.venue, home_address)
+                    direct_home = route_when(
+                        route_for_absorption, released.venue, home_address, released.start
+                    )
                 if direct_home is None:
                     skipped.append(
                         f"lodging {trip.key} return: {released.label}→home route failed — "

@@ -5,7 +5,7 @@ weeks away, and exhausted the daily Distance Matrix quota within the first few
 sweeps after the reset. Google is asked with `departure_time=now`, so a far
 drive's answer does not improve by re-asking every 30 minutes. The router
 reuses an entry younger than `ROUTE_TTL` unless the drive starts within
-`reconcile_sweep.LIVE_ROUTE_HORIZON`, where current traffic matters.
+`LIVE_ROUTE_HORIZON`, where current traffic matters.
 
 Hint, not authority (per `coding-policy: stateful-artifacts`), like
 `airport_facts_cache`: a missing, unreadable or other-versioned file means
@@ -37,6 +37,10 @@ from skip_state import state_dir
 
 ROUTE_CACHE_SCHEMA_VERSION = 1
 ROUTE_TTL = timedelta(hours=24)
+# A drive starting within this horizon is routed live: current traffic matters
+# there, and nowhere else since Google is asked with `departure_time=now`. It
+# matches the Calendar admission horizon (`reconcile._MATERIAL_UPDATE_HORIZON`).
+LIVE_ROUTE_HORIZON = timedelta(hours=2)
 _CACHE_FILE = "route-cache.json"
 
 
@@ -73,7 +77,7 @@ def load_routes() -> dict[RouteKey, CachedRoute]:
         return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         print(
             f"[drive-engine] route cache {path} unreadable ({exc}); routing live", file=sys.stderr
         )

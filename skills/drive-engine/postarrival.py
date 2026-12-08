@@ -389,7 +389,9 @@ def compose_postarrival(
         dropped: set[str] = set()
         for meeting in candidates:
             assert meeting.location is not None
-            drive = route_for_reachability(guard.airport_point, meeting.location)
+            drive = route_when(
+                route_for_reachability, guard.airport_point, meeting.location, guard.ready_at
+            )
             note = _unreachable_note(guard, meeting, drive, max_handoff_drive)
             if note is not None:
                 diagnostics.append(note)
@@ -542,7 +544,7 @@ def _apply_handoff(
     need_return = not meeting.return_suppressed
     # A required return determines whether the arrival can hand off to the meeting.
     ret_drive = (
-        route_when(route, venue, return_dest, guard.ready_at)
+        route_when(route, venue, return_dest, meeting.end)
         if need_return and return_dest is not None
         else None
     )
