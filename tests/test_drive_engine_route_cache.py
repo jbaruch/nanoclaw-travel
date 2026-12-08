@@ -53,7 +53,7 @@ def test_distant_drive_is_reused_by_later_sweeps_within_the_ttl():
     later = Maps(seconds=5400)
     distances: dict = {}
     route = sweep(later, NOW + timedelta(hours=23), distances)
-    assert route_when(route, *PAIR, NOW + timedelta(days=10)) == timedelta(minutes=30)
+    assert route_when(route, *PAIR, arrives=NOW + timedelta(days=10)) == timedelta(minutes=30)
     assert later.calls == []
     assert distances == {PAIR: 25.0}
 
@@ -63,8 +63,8 @@ def test_near_term_drive_is_routed_live_once_per_sweep():
     later = Maps(seconds=2700)
     route = sweep(later, NOW + timedelta(minutes=30))
     soon = NOW + timedelta(hours=2)  # a 30-min drive arriving then starts in 1.5 h
-    assert route_when(route, *PAIR, soon) == timedelta(minutes=45)
-    assert route_when(route, *PAIR, soon) == timedelta(minutes=45)
+    assert route_when(route, *PAIR, arrives=soon) == timedelta(minutes=45)
+    assert route_when(route, *PAIR, arrives=soon) == timedelta(minutes=45)
     assert route(*PAIR) == timedelta(minutes=45)
     assert later.calls == [PAIR]
 
@@ -110,10 +110,21 @@ def test_arrival_time_is_measured_from_the_drive_start():
     later = Maps(seconds=7200)
     route = sweep(later, NOW + timedelta(minutes=30))
     # A two-hour drive arriving in 3.5 h starts in 1.5 h, inside the horizon.
-    route_when(route, *PAIR, NOW + timedelta(hours=4))
+    route_when(route, *PAIR, arrives=NOW + timedelta(hours=4))
     assert later.calls == [PAIR]
 
 
 def test_invalid_utf8_cache_routes_live(state):
     (state / "route-cache.json").write_bytes(b"\xff\xfe not utf-8")
     assert load_routes() == {}
+
+
+def test_a_departure_time_is_not_shifted_by_the_drive_duration():
+    sweep(Maps(seconds=6 * 3600), NOW)(*PAIR)
+    later = Maps(seconds=6 * 3600)
+    route = sweep(later, NOW + timedelta(minutes=30))
+    # A six-hour drive departing in seven hours is not near-term yet.
+    route_when(route, *PAIR, starts=NOW + timedelta(hours=7))
+    assert later.calls == []
+    route_when(route, *PAIR, starts=NOW + timedelta(hours=2))
+    assert later.calls == [PAIR]

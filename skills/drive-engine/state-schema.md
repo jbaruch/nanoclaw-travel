@@ -74,7 +74,7 @@ Cross-sweep cache of drive durations keyed by directed `(origin, destination)`. 
 }
 ```
 
-- A route younger than `ROUTE_TTL` (24 h) is reused unless the drive starts within `LIVE_ROUTE_HORIZON` (2 h, the Calendar admission horizon), which is routed live once per sweep. A caller that passes an arrival time is measured from the drive's start (arrival minus the cached duration). Every leg that builds a Calendar drive block passes its time; only callers that do not know when a drive happens (trip classification, lodging membership, EV distance lookups) take the cached answer. An entry dated in the future is not fresh.
+- A route younger than `ROUTE_TTL` (24 h) is reused unless the drive starts within `LIVE_ROUTE_HORIZON` (2 h, the Calendar admission horizon), which is routed live once per sweep. Callers pass either the drive's start (`starts=`) or the time it must arrive (`arrives=`); an arrival is measured from the drive's start (arrival minus the cached duration). A failed near-term refresh fails closed: the leg holds as on any route failure rather than reusing stale timing. Every leg that builds a Calendar drive block passes its time; only callers that do not know when a drive happens (trip classification, lodging membership, EV distance lookups) take the cached answer. An entry dated in the future is not fresh.
 - Only successful provider answers are stored, so a quota refusal or failure is retried by the next sweep. Entries past the TTL are dropped on write.
 - **Hint, not authority**: a missing, unreadable or other-versioned file reads as empty and the sweep routes live; malformed entries are dropped. A write failure is reported on stderr and the sweep continues.
 

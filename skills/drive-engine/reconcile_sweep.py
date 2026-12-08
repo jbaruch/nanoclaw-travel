@@ -344,14 +344,17 @@ def make_route(
     # settles for a cross-sweep answer and never asks twice.
     asked: set[tuple[str, str]] = set()
 
-    def route_at(origin: str, destination: str, at: datetime | None) -> timedelta | None:
+    def route_at(
+        origin: str, destination: str, starts: datetime | None, arrives: datetime | None
+    ) -> timedelta | None:
         key = (origin, destination)
         kept = persisted.get(key) if persisted is not None and now is not None else None
-        # `at` may be an arrival; measure the horizon from when the drive starts.
-        start = None if at is None or kept is None else at - timedelta(seconds=kept.seconds)
-        live = (
-            at is not None and now is not None and min(at, start or at) - now <= LIVE_ROUTE_HORIZON
-        )
+        # Measure the horizon from when the drive starts; an arrival-anchored
+        # drive starts its cached duration earlier.
+        start = starts
+        if start is None and arrives is not None:
+            start = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
+        live = start is not None and now is not None and start - now <= LIVE_ROUTE_HORIZON
         if key in memo and (not live or key in asked):
             return memo[key]
         if not live and kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
@@ -400,15 +403,18 @@ def make_route(
 
 
 class _Router:
-    """A `RouteFn`; `.at(origin, destination, when)` also names when the drive
-    happens, so a near-term drive is routed live (#437). Callers without a time
-    use the plain call and may get a cross-sweep answer."""
+    """A `RouteFn`; `.at(origin, destination, starts, arrives)` also names when
+    the drive starts or must arrive, so a near-term drive is routed live (#437).
+    Callers without a time use the plain call and may get a cross-sweep answer."""
 
-    def __init__(self, route_at: Callable[[str, str, datetime | None], timedelta | None]):
+    def __init__(
+        self,
+        route_at: Callable[[str, str, datetime | None, datetime | None], timedelta | None],
+    ):
         self.at = route_at
 
     def __call__(self, origin: str, destination: str) -> timedelta | None:
-        return self.at(origin, destination, None)
+        return self.at(origin, destination, None, None)
 
 
 @dataclass(frozen=True)
@@ -1997,9 +2003,9 @@ def _run_sweep() -> dict:
         return True
 
     def classification_route_at(
-        origin: str, destination: str, at: datetime | None
+        origin: str, destination: str, starts: datetime | None, arrives: datetime | None
     ) -> timedelta | None:
-        drive = route_when(route, origin, destination, at)
+        drive = route_when(route, origin, destination, starts=starts, arrives=arrives)
         if drive is None:
             flag_missing_classification((origin, destination))
         return drive

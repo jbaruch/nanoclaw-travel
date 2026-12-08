@@ -139,7 +139,13 @@ def attendance_desired_blocks(
                     drive = (
                         prior
                         if prior is not None and not conflict(prior)
-                        else route_when(route, origin, destination, anchor)
+                        else route_when(
+                            route,
+                            origin,
+                            destination,
+                            starts=anchor if returning else None,
+                            arrives=None if returning else anchor,
+                        )
                     )
                     if (
                         drive is None

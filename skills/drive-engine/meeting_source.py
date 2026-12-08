@@ -397,7 +397,17 @@ def meeting_desired_blocks(
                 if admission is not None and not isinstance(gap, int)
                 else None
             )
-            drive = prior if prior is not None else route_when(route, origin, destination, target)
+            drive = (
+                prior
+                if prior is not None
+                else route_when(
+                    route,
+                    origin,
+                    destination,
+                    starts=target if returning else None,
+                    arrives=None if returning else target,
+                )
+            )
             if drive is None:
                 _hold(skipped, held, meeting, leg, kind, f"{tag}: route failed")
                 continue

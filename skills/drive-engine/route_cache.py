@@ -149,11 +149,19 @@ def store_routes(routes: dict[RouteKey, CachedRoute], *, now: datetime) -> None:
 
 
 def route_when(
-    route: Any, origin: str, destination: str, when: datetime | None
+    route: Any,
+    origin: str,
+    destination: str,
+    *,
+    starts: datetime | None = None,
+    arrives: datetime | None = None,
 ) -> timedelta | None:
-    """Ask `route` for a drive happening at `when`. The sweep's router routes a
-    near-term drive live through `.at`; any other `RouteFn` gets a plain call."""
-    at: Callable[[str, str, datetime | None], timedelta | None] | None = getattr(route, "at", None)
+    """Ask `route` for a drive that starts or arrives at a known time. The
+    sweep's router routes a near-term drive live through `.at`; any other
+    `RouteFn` gets a plain call."""
+    at: Callable[[str, str, datetime | None, datetime | None], timedelta | None] | None = getattr(
+        route, "at", None
+    )
     if at is not None:
-        return at(origin, destination, when)
+        return at(origin, destination, starts, arrives)
     return route(origin, destination)
