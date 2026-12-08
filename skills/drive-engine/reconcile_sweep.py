@@ -354,7 +354,12 @@ def make_route(
         start = starts
         if start is None and arrives is not None:
             start = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
-        live = start is not None and now is not None and start - now <= LIVE_ROUTE_HORIZON
+        # A drive already under way needs no fresh traffic (#437 review).
+        live = (
+            start is not None
+            and now is not None
+            and timedelta(0) <= start - now <= LIVE_ROUTE_HORIZON
+        )
         if key in memo and (not live or key in asked):
             return memo[key]
         if not live and kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:

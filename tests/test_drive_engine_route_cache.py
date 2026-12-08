@@ -128,3 +128,11 @@ def test_a_departure_time_is_not_shifted_by_the_drive_duration():
     assert later.calls == []
     route_when(route, *PAIR, starts=NOW + timedelta(hours=2))
     assert later.calls == [PAIR]
+
+
+def test_a_drive_already_under_way_is_not_refreshed():
+    sweep(Maps(), NOW)(*PAIR)
+    later = Maps()
+    route = sweep(later, NOW + timedelta(minutes=30))
+    assert route_when(route, *PAIR, starts=NOW - timedelta(days=1)) == timedelta(minutes=30)
+    assert later.calls == []

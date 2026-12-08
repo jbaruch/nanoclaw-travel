@@ -847,7 +847,10 @@ def lodging_desired_blocks(
         ctx = contexts.get(trip.key, TripContext())
         outbound_drive = _classification_drive(trip, home_address, route, classification)
         anchor = _outbound_anchor(trip, ctx)
-        if outbound_drive is not None and anchor - outbound_drive - now <= LIVE_ROUTE_HORIZON:
+        if (
+            outbound_drive is not None
+            and timedelta(0) <= anchor - outbound_drive - now <= LIVE_ROUTE_HORIZON
+        ):
             # A near-term outbound takes live traffic; a failed refresh holds
             # the leg like any route failure instead of reusing stale timing (#437).
             outbound_drive = route_when(
