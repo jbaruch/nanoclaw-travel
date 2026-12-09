@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.45 — 2026-12-08
+
+- Keep Drive Engine route durations across sweeps for 24 hours and ask Google again only for new pairs, expired entries, or drives starting within two hours, so the daily Distance Matrix quota is no longer spent re-asking about distant drives every 30 minutes (#437).
+
 ## 0.3.44 — 2026-12-07
 
 - Reuse route results within one Drive Engine sweep so overlapping checks do not make a second paid request for the same directed pair after an unknown result or a successful TomTom fallback. Retry unknown routes in the next sweep.

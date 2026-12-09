@@ -9,6 +9,7 @@ Each on-disk file has one owner module that owns its schema (only it migrates `s
 - `conference-attendance.json` — owned by `conference_attendance.py`; `record_attendance.py` is its intake writer, and the sweep reads it through `load_attendances`. The full schema, grounding and matching contract lives in [attendance-contract.md](attendance-contract.md).
 - `skip-state.json` — owned by `skip_state.py`. Writer and reader are co-bundled and go through the owner API: the skip action (`skip_drive.py`) writes via `add_skip`, the sweep (`reconcile_sweep.py`) reads via `load_active_skips`. No skill rewrites the file directly.
 - `airport-facts.json` — owned by `airport_facts_cache.py`. The sweep (`reconcile_sweep.py`) both reads (`load_static_facts`) and writes (`store_static_facts`) through the owner API (#211).
+- `route-cache.json` — owned by `route_cache.py`. The sweep's router (`reconcile_sweep.make_route`) reads it once per sweep (`load_routes`) and writes after each successful provider answer (`store_routes`) (#437).
 - `unplanned-notices.v1.json` — owned by `skills/drive-engine/unplanned_notices.py`. The sweep (`skills/drive-engine/reconcile_sweep.py`) reads and writes it through `due_notices` (#334).
 - `drive-decisions.json` — owned by `drive_decision.py`. The sweep writes the drive-time-derived verdict (`record_drive_time`, `mark_asked`) and the answer action (`answer_drive_or_fly.py`) writes the operator's (`record_operator_answer`). `check-travel-bookings` is a read-only, non-migrating consumer in another skill (#231).
 
@@ -59,6 +60,23 @@ Tolerance:
 Migration:
 
 - `schema_version` `1` is the initial version; no migration exists yet. A future shape change bumps the version and adds the owner-side upgrade-on-read per `coding-policy: stateful-artifacts`. A version below the current floor has no migration path (v1 is first) and is refused; a version above is refused on both paths until the plugin is upgraded to accept it (see Tolerance — this artifact fails closed rather than reading a newer file as no-usable-prior-state, #184).
+
+### `route-cache.json`
+
+Cross-sweep cache of drive durations keyed by directed `(origin, destination)`. Owned by `route_cache.py`. Introduced in #437: re-asking Google for every pair on every 30-minute sweep exhausted the daily Distance Matrix quota within about 90 minutes of its reset.
+
+```json
+{
+  "schema_version": 1,
+  "routes": [
+    {"origin": "12 Example St", "destination": "BNA", "seconds": 1800, "km": 25.0, "fetched_at": "2026-12-08T12:00:00+00:00"}
+  ]
+}
+```
+
+- A route younger than `ROUTE_TTL` (24 h) is reused unless the drive starts within `LIVE_ROUTE_HORIZON` (2 h, the Calendar admission horizon), which is routed live once per sweep. Callers pass either the drive's start (`starts=`) or the time it must arrive (`arrives=`). A start is near-term when it lies between now and the horizon; an arrival is near-term while it is still ahead and its estimated start (arrival minus the cached duration) is within the horizon. A failed near-term refresh fails closed: the leg holds as on any route failure rather than reusing stale timing. Every leg that builds a Calendar drive block passes its time; only callers that do not know when a drive happens (trip classification, lodging membership, EV distance lookups) take the cached answer. An entry dated in the future is not fresh.
+- Only successful provider answers are stored, so a quota refusal or failure is retried by the next sweep. Entries past the TTL are dropped on write.
+- **Hint, not authority**: a missing, unreadable or other-versioned file reads as empty and the sweep routes live; malformed entries are dropped. A write failure is reported on stderr and the sweep continues.
 
 ### `airport-facts.json`
 

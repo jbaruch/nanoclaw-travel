@@ -316,6 +316,8 @@ def make_route(
     *,
     cache: dict[tuple[str, str], timedelta | None] | None = None,
     distances: dict[tuple[str, str], float] | None = None,
+    persisted: dict | None = None,
+    now: datetime | None = None,
 ) -> RouteFn:
     """A memoizing `route(origin, destination) -> timedelta | None`.
 
@@ -326,24 +328,63 @@ def make_route(
     same answer the provider would return again (#172). A failed route caches None
     too, so a dead endpoint isn't re-attempted every leg.
 
+    With `persisted` and `now`, a successful answer is also kept across sweeps
+    (`route_cache`, #437); see `_Router` for which calls bypass it.
+
     There is no routing deadline: the plan phase runs to completion (#211).
     Runaway routing is bounded instead by the maps client's per-call timeout
     (`_SWEEP_MAPS_TIMEOUT_SECONDS`) — a hung provider fails the single leg (cached
     as None) rather than stalling the sweep.
     """
     from maps_client import MapsError
+    from route_cache import LIVE_ROUTE_HORIZON, ROUTE_TTL, CachedRoute, store_routes
 
     memo: dict[tuple[str, str], timedelta | None] = {} if cache is None else cache
+    # Pairs the provider was asked about this sweep, so a near-term call never
+    # settles for a cross-sweep answer and never asks twice.
+    asked: set[tuple[str, str]] = set()
+    live_memo: dict[tuple[str, str], timedelta | None] = {}
 
-    def route(origin: str, destination: str) -> timedelta | None:
+    def route_at(
+        origin: str, destination: str, starts: datetime | None, arrives: datetime | None
+    ) -> timedelta | None:
         key = (origin, destination)
-        if key in memo:
-            return memo[key]
+        kept = persisted.get(key) if persisted is not None and now is not None else None
+        # Near-term means the drive is still ahead and starts within the
+        # horizon. An arrival-anchored drive is ahead until its arrival, and its
+        # start is estimated from the cached duration (#437).
+        live = False
+        if now is not None and starts is not None:
+            live = timedelta(0) <= starts - now <= LIVE_ROUTE_HORIZON
+        elif now is not None and arrives is not None:
+            estimate = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
+            live = arrives >= now and estimate - now <= LIVE_ROUTE_HORIZON
+        if live and key in asked:
+            return live_memo[key]
+        if not live:
+            if key in memo:
+                return memo[key]
+            if kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
+                if distances is not None and kept.km is not None:
+                    distances[key] = kept.km
+                memo[key] = timedelta(seconds=kept.seconds)
+                return memo[key]
+            if key in asked:
+                return live_memo[key]
+        asked.add(key)
+
+        def remember(value: timedelta | None) -> timedelta | None:
+            # A failed live call holds only near-term callers; untimed and
+            # distant callers still use a fresh cached entry this sweep.
+            live_memo[key] = value
+            if value is not None or not live:
+                memo[key] = value
+            return value
+
         try:
             tt = maps.travel_time(origin, destination)
         except (MapsError, urllib.error.URLError, TimeoutError):
-            memo[key] = None
-            return None
+            return remember(None)
         if tt.source != "google" and _has_text_airport(key):
             # The backup geocoded "SFO airport" as the town of Airport, MO (#334).
             # A text airport is trusted from the primary only; the leg is held.
@@ -352,21 +393,44 @@ def make_route(
                 f"text airport ({tt.origin_resolved} → {tt.destination_resolved}) refused",
                 file=sys.stderr,
             )
-            memo[key] = None
-            return None
+            return remember(None)
         seconds = (
             tt.in_traffic_seconds if tt.in_traffic_seconds is not None else tt.duration_seconds
         )
         result = timedelta(seconds=seconds)
-        if distances is not None:
-            from ev_charging import finite
+        from ev_charging import finite
 
-            if finite(tt.distance_meters, 0, 100000000):
-                distances[key] = tt.distance_meters / 1000
-        memo[key] = result
+        km = tt.distance_meters / 1000 if finite(tt.distance_meters, 0, 100000000) else None
+        if distances is not None and km is not None:
+            distances[key] = km
+        remember(result)
+        if persisted is not None and now is not None:
+            persisted[key] = CachedRoute(int(seconds), km, now)
+            try:
+                store_routes(persisted, now=now)
+            except OSError as exc:
+                print(
+                    f"[drive-engine] route cache not saved ({exc}); next sweep routes live",
+                    file=sys.stderr,
+                )
         return result
 
-    return route
+    return _Router(route_at)
+
+
+class _Router:
+    """A `RouteFn`; `.at(origin, destination, starts, arrives)` also names when
+    the drive starts or must arrive, so a near-term drive is routed live (#437).
+    Callers without a time use the plain call and may get a cross-sweep answer."""
+
+    def __init__(
+        self,
+        route_at: Callable[[str, str, datetime | None, datetime | None], timedelta | None],
+    ):
+        self.at = route_at
+
+    def __call__(self, origin: str, destination: str) -> timedelta | None:
+        return self.at(origin, destination, None, None)
 
 
 @dataclass(frozen=True)
@@ -1936,7 +2000,15 @@ def _run_sweep() -> dict:
     # not a routing deadline (#211).
     route_distances: dict[tuple[str, str], float] = {}
     route_cache: dict[tuple[str, str], timedelta | None] = {}
-    route = make_route(maps, cache=route_cache, distances=route_distances)
+    from route_cache import load_routes, route_when
+
+    route = make_route(
+        maps,
+        cache=route_cache,
+        distances=route_distances,
+        persisted=load_routes(),
+        now=now,
+    )
     membership_unknown = False
 
     def flag_missing_classification(pair: tuple[str, str]) -> bool:
@@ -1946,11 +2018,16 @@ def _run_sweep() -> dict:
         membership_unknown = True
         return True
 
-    def classification_route(origin: str, destination: str) -> timedelta | None:
-        drive = route(origin, destination)
+    def classification_route_at(
+        origin: str, destination: str, starts: datetime | None, arrives: datetime | None
+    ) -> timedelta | None:
+        drive = route_when(route, origin, destination, starts=starts, arrives=arrives)
         if drive is None:
             flag_missing_classification((origin, destination))
         return drive
+
+    # Callers with a drive time still reach the live path through `.at` (#437).
+    classification_route = _Router(classification_route_at)
 
     # --- flight sources: byAir records + TripIt segments (R2 union) ---
     records = []

@@ -14,6 +14,7 @@ from conference_attendance import Attendance
 from itinerary import ATTENDANCE, AttendancePresence, AttendanceScope, Itinerary
 from meeting_source import DEFAULT_MAX_REASONABLE_DRIVE, MIN_MEETING_DRIVE
 from reconcile import DesiredBlock, HeldLeg, RouteAdmission
+from route_cache import route_when
 from scan import same_place
 
 RouteFn = Callable[[str, str], timedelta | None]
@@ -138,7 +139,13 @@ def attendance_desired_blocks(
                     drive = (
                         prior
                         if prior is not None and not conflict(prior)
-                        else route(origin, destination)
+                        else route_when(
+                            route,
+                            origin,
+                            destination,
+                            starts=anchor if returning else None,
+                            arrives=None if returning else anchor,
+                        )
                     )
                     if (
                         drive is None

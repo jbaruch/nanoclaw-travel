@@ -74,6 +74,7 @@ from drive_decision import (  # noqa: E402
 )
 from lodging import CHECK_IN, CHECK_OUT, hotel_name, lodging_role  # noqa: E402
 from reconcile import DesiredBlock, HeldLeg, RouteAdmission  # noqa: E402
+from route_cache import LIVE_ROUTE_HORIZON, route_when  # noqa: E402
 from trip_key import trip_key  # noqa: E402
 from trip_origin import parse_schedule_time  # noqa: E402
 
@@ -876,7 +877,9 @@ def lodging_desired_blocks(
                     else None
                 )
                 if direct_out is None:
-                    direct_out = route_for_absorption(home_address, out.venue)
+                    direct_out = route_when(
+                        route_for_absorption, home_address, out.venue, arrives=out.end
+                    )
             if out is not None and direct_out is None:
                 skipped.append(
                     f"lodging {trip.key} outbound: home→{out.label} route failed — "
@@ -894,9 +897,28 @@ def lodging_desired_blocks(
                 )
                 absorbs = out.key
             else:
-                outbound = _outbound_block(trip, ctx, outbound_drive, home_address)
+                anchor = _outbound_anchor(trip, ctx)
+                via_lodging: timedelta | None = outbound_drive
+                if anchor >= now and anchor - outbound_drive - now <= LIVE_ROUTE_HORIZON:
+                    # A near-term outbound takes live traffic. A failed refresh
+                    # holds this leg only, never the trip's other legs (#437).
+                    via_lodging = route_when(
+                        route_for_absorption, home_address, trip.address, arrives=anchor
+                    )
+                outbound = (
+                    None
+                    if via_lodging is None
+                    else _outbound_block(trip, ctx, via_lodging, home_address)
+                )
                 absorbs = None
-            if outbound.anchor >= now:
+            if outbound is None:
+                hold(
+                    trip,
+                    KIND_OUTBOUND,
+                    _outbound_anchor(trip, ctx),
+                    f"lodging {trip.key} outbound: home→lodging route failed",
+                )
+            elif outbound.anchor >= now:
                 trip_blocks.append(outbound)
                 if absorbs is not None:
                     subsumed.append(absorbs)
@@ -924,7 +946,9 @@ def lodging_desired_blocks(
                     else None
                 )
                 if direct_home is None:
-                    direct_home = route_for_absorption(released.venue, home_address)
+                    direct_home = route_when(
+                        route_for_absorption, released.venue, home_address, starts=released.start
+                    )
                 if direct_home is None:
                     skipped.append(
                         f"lodging {trip.key} return: {released.label}→home route failed — "
@@ -954,7 +978,9 @@ def lodging_desired_blocks(
                     else None
                 )
                 if return_drive is None:
-                    return_drive = route(trip.address, home_address)
+                    return_drive = route_when(
+                        route, trip.address, home_address, starts=_lodging_return_anchor(trip, ctx)
+                    )
                 if return_drive is None:
                     reason = f"lodging {trip.key}: lodging→home route failed"
                     hold(trip, KIND_RETURN, _return_anchor(trip, ctx), reason)

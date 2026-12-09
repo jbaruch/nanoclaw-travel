@@ -1,4 +1,5 @@
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -149,3 +150,19 @@ def nightly_travel_sync_precheck(tmp_path):
         "skills/nightly-travel-sync/precheck.py",
     )
     return module, db_path
+
+
+@pytest.fixture(autouse=True)
+def _no_cross_sweep_route_cache(request, monkeypatch):
+    """Sweep tests assert per-sweep routing, so the cross-sweep route cache
+    (#437) starts empty and is never written unless a test opts in with
+    `@pytest.mark.route_cache`."""
+    if request.node.get_closest_marker("route_cache"):
+        return
+    drive_engine = str(REPO_ROOT / "skills" / "drive-engine")
+    if drive_engine not in sys.path:
+        sys.path.insert(0, drive_engine)
+    import route_cache
+
+    monkeypatch.setattr(route_cache, "load_routes", lambda: {})
+    monkeypatch.setattr(route_cache, "store_routes", lambda routes, *, now: None)

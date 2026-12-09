@@ -1121,6 +1121,8 @@ def test_ev_enabled_sweep_measures_route_distance_on_repeat(
             return super().now(tz) + timedelta(minutes=30)
 
     monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
+    # Sweep tests run with the cross-sweep route cache disabled (conftest);
+    # tests/test_drive_engine_route_cache.py covers reuse and expiry (#437).
     routes.clear()
     selectors.clear()
     departures.clear()

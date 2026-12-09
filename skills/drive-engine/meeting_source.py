@@ -37,6 +37,7 @@ if str(_BUNDLE_DIR) not in sys.path:
 
 from block_codec import parse_block  # noqa: E402
 from reconcile import DesiredBlock, HeldLeg, RouteAdmission  # noqa: E402
+from route_cache import route_when  # noqa: E402
 from scan import _MARKER_RE, same_place  # noqa: E402
 
 # A drive block's human summary always starts with this.
@@ -396,7 +397,17 @@ def meeting_desired_blocks(
                 if admission is not None and not isinstance(gap, int)
                 else None
             )
-            drive = prior if prior is not None else route(origin, destination)
+            drive = (
+                prior
+                if prior is not None
+                else route_when(
+                    route,
+                    origin,
+                    destination,
+                    starts=target if returning else None,
+                    arrives=None if returning else target,
+                )
+            )
             if drive is None:
                 _hold(skipped, held, meeting, leg, kind, f"{tag}: route failed")
                 continue

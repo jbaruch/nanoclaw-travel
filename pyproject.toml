@@ -1,6 +1,9 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+markers = [
+    "route_cache: use the real cross-sweep route cache (#437)",
+]
 
 [tool.ruff]
 # Cover both shipped Python (skills/) and test code (tests/) per
