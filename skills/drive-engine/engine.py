@@ -495,7 +495,7 @@ def _build_transfer(
         _airport_point(leg.origin_airport, airport_info),
         _airport_point(leg.dest_airport, airport_info),
     )
-    drive = route_when(route, *route_key, starts=leg.window_start)
+    drive = route_when(route, *route_key, arrives=leg.window_end)
     if drive is None:
         return None, f"transfer {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:

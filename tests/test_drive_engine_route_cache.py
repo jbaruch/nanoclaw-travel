@@ -136,3 +136,30 @@ def test_a_drive_already_under_way_is_not_refreshed():
     route = sweep(later, NOW + timedelta(minutes=30))
     assert route_when(route, *PAIR, starts=NOW - timedelta(days=1)) == timedelta(minutes=30)
     assert later.calls == []
+
+
+def test_an_arrival_still_ahead_is_refreshed_even_if_the_estimated_start_passed():
+    sweep(Maps(seconds=3600), NOW)(*PAIR)
+    later = Maps(seconds=1800)
+    route = sweep(later, NOW + timedelta(minutes=30))
+    assert route_when(route, *PAIR, arrives=NOW + timedelta(hours=1)) == timedelta(minutes=30)
+    assert later.calls == [PAIR]
+
+
+def test_a_failed_near_term_refresh_is_retried_next_sweep():
+    sweep(Maps(seconds=3600), NOW)(*PAIR)
+    arrive = NOW + timedelta(hours=2)
+    assert (
+        route_when(sweep(Maps(fail=True), NOW + timedelta(minutes=30)), *PAIR, arrives=arrive)
+        is None
+    )
+    retry = Maps()
+    route_when(sweep(retry, NOW + timedelta(hours=1)), *PAIR, arrives=arrive)
+    assert retry.calls == [PAIR]
+
+
+def test_a_past_arrival_is_not_refreshed():
+    sweep(Maps(), NOW)(*PAIR)
+    later = Maps()
+    route_when(sweep(later, NOW + timedelta(hours=1)), *PAIR, arrives=NOW)
+    assert later.calls == []

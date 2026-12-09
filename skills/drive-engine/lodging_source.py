@@ -849,7 +849,8 @@ def lodging_desired_blocks(
         anchor = _outbound_anchor(trip, ctx)
         if (
             outbound_drive is not None
-            and timedelta(0) <= anchor - outbound_drive - now <= LIVE_ROUTE_HORIZON
+            and anchor >= now
+            and anchor - outbound_drive - now <= LIVE_ROUTE_HORIZON
         ):
             # A near-term outbound takes live traffic; a failed refresh holds
             # the leg like any route failure instead of reusing stale timing (#437).

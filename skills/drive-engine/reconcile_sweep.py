@@ -349,17 +349,15 @@ def make_route(
     ) -> timedelta | None:
         key = (origin, destination)
         kept = persisted.get(key) if persisted is not None and now is not None else None
-        # Measure the horizon from when the drive starts; an arrival-anchored
-        # drive starts its cached duration earlier.
-        start = starts
-        if start is None and arrives is not None:
-            start = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
-        # A drive already under way needs no fresh traffic (#437 review).
-        live = (
-            start is not None
-            and now is not None
-            and timedelta(0) <= start - now <= LIVE_ROUTE_HORIZON
-        )
+        # Near-term means the drive is still ahead and starts within the
+        # horizon. An arrival-anchored drive is ahead until its arrival, and its
+        # start is estimated from the cached duration (#437).
+        live = False
+        if now is not None and starts is not None:
+            live = timedelta(0) <= starts - now <= LIVE_ROUTE_HORIZON
+        elif now is not None and arrives is not None:
+            estimate = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
+            live = arrives >= now and estimate - now <= LIVE_ROUTE_HORIZON
         if key in memo and (not live or key in asked):
             return memo[key]
         if not live and kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
