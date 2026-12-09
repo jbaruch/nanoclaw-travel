@@ -163,3 +163,12 @@ def test_a_past_arrival_is_not_refreshed():
     later = Maps()
     route_when(sweep(later, NOW + timedelta(hours=1)), *PAIR, arrives=NOW)
     assert later.calls == []
+
+
+def test_a_failed_live_refresh_does_not_poison_cached_callers():
+    sweep(Maps(), NOW)(*PAIR)
+    route = sweep(Maps(fail=True), NOW + timedelta(minutes=30))
+    assert route_when(route, *PAIR, starts=NOW + timedelta(hours=1)) is None
+    assert route_when(route, *PAIR, starts=NOW + timedelta(hours=1)) is None
+    assert route(*PAIR) == timedelta(minutes=30)
+    assert route_when(route, *PAIR, starts=NOW + timedelta(days=5)) == timedelta(minutes=30)

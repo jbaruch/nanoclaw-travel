@@ -846,17 +846,6 @@ def lodging_desired_blocks(
         # actual outer leg goes directly to a venue instead.
         ctx = contexts.get(trip.key, TripContext())
         outbound_drive = _classification_drive(trip, home_address, route, classification)
-        anchor = _outbound_anchor(trip, ctx)
-        if (
-            outbound_drive is not None
-            and anchor >= now
-            and anchor - outbound_drive - now <= LIVE_ROUTE_HORIZON
-        ):
-            # A near-term outbound takes live traffic; a failed refresh holds
-            # the leg like any route failure instead of reusing stale timing (#437).
-            outbound_drive = route_when(
-                route_for_absorption, home_address, trip.address, arrives=anchor
-            )
         if outbound_drive is None:
             hold_trip(trip, f"lodging {trip.key}: home→lodging route failed")
             continue
@@ -908,9 +897,28 @@ def lodging_desired_blocks(
                 )
                 absorbs = out.key
             else:
-                outbound = _outbound_block(trip, ctx, outbound_drive, home_address)
+                anchor = _outbound_anchor(trip, ctx)
+                via_lodging: timedelta | None = outbound_drive
+                if anchor >= now and anchor - outbound_drive - now <= LIVE_ROUTE_HORIZON:
+                    # A near-term outbound takes live traffic. A failed refresh
+                    # holds this leg only, never the trip's other legs (#437).
+                    via_lodging = route_when(
+                        route_for_absorption, home_address, trip.address, arrives=anchor
+                    )
+                outbound = (
+                    None
+                    if via_lodging is None
+                    else _outbound_block(trip, ctx, via_lodging, home_address)
+                )
                 absorbs = None
-            if outbound.anchor >= now:
+            if outbound is None:
+                hold(
+                    trip,
+                    KIND_OUTBOUND,
+                    _outbound_anchor(trip, ctx),
+                    f"lodging {trip.key} outbound: home→lodging route failed",
+                )
+            elif outbound.anchor >= now:
                 trip_blocks.append(outbound)
                 if absorbs is not None:
                     subsumed.append(absorbs)

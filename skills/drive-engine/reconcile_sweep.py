@@ -343,6 +343,7 @@ def make_route(
     # Pairs the provider was asked about this sweep, so a near-term call never
     # settles for a cross-sweep answer and never asks twice.
     asked: set[tuple[str, str]] = set()
+    live_memo: dict[tuple[str, str], timedelta | None] = {}
 
     def route_at(
         origin: str, destination: str, starts: datetime | None, arrives: datetime | None
@@ -358,19 +359,32 @@ def make_route(
         elif now is not None and arrives is not None:
             estimate = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
             live = arrives >= now and estimate - now <= LIVE_ROUTE_HORIZON
-        if key in memo and (not live or key in asked):
-            return memo[key]
-        if not live and kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
-            if distances is not None and kept.km is not None:
-                distances[key] = kept.km
-            memo[key] = timedelta(seconds=kept.seconds)
-            return memo[key]
+        if live and key in asked:
+            return live_memo[key]
+        if not live:
+            if key in memo:
+                return memo[key]
+            if kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
+                if distances is not None and kept.km is not None:
+                    distances[key] = kept.km
+                memo[key] = timedelta(seconds=kept.seconds)
+                return memo[key]
+            if key in asked:
+                return live_memo[key]
         asked.add(key)
+
+        def remember(value: timedelta | None) -> timedelta | None:
+            # A failed live call holds only near-term callers; untimed and
+            # distant callers still use a fresh cached entry this sweep.
+            live_memo[key] = value
+            if value is not None or not live:
+                memo[key] = value
+            return value
+
         try:
             tt = maps.travel_time(origin, destination)
         except (MapsError, urllib.error.URLError, TimeoutError):
-            memo[key] = None
-            return None
+            return remember(None)
         if tt.source != "google" and _has_text_airport(key):
             # The backup geocoded "SFO airport" as the town of Airport, MO (#334).
             # A text airport is trusted from the primary only; the leg is held.
@@ -379,8 +393,7 @@ def make_route(
                 f"text airport ({tt.origin_resolved} → {tt.destination_resolved}) refused",
                 file=sys.stderr,
             )
-            memo[key] = None
-            return None
+            return remember(None)
         seconds = (
             tt.in_traffic_seconds if tt.in_traffic_seconds is not None else tt.duration_seconds
         )
@@ -390,7 +403,7 @@ def make_route(
         km = tt.distance_meters / 1000 if finite(tt.distance_meters, 0, 100000000) else None
         if distances is not None and km is not None:
             distances[key] = km
-        memo[key] = result
+        remember(result)
         if persisted is not None and now is not None:
             persisted[key] = CachedRoute(int(seconds), km, now)
             try:
