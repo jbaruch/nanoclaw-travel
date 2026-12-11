@@ -1678,3 +1678,32 @@ def test_sweep_keeps_only_gps_confirmed_departure_when_fix_is_gone(gps_confirmed
     ).plan
     assert (not plan.deletes) is gps_confirmed
     assert not any(entry.desired.identity == departure_key for entry in plan.creates)
+
+
+def _http_429():
+    return HTTPError("https://api.tomtom.com", 429, "Too Many Requests", {}, None)
+
+
+def _rate_limited_after(raised):
+    class Maps:
+        def travel_time(self, *_args, **_kwargs):
+            raise raised
+
+    maps = reconcile_sweep._SweepMaps(Maps())
+    with pytest.raises(Exception):  # noqa: B017
+        maps.travel_time("A", "B")
+    return maps.rate_limited
+
+
+def test_sweep_maps_flags_a_raw_tomtom_429():
+    assert _rate_limited_after(_http_429())
+
+
+def test_sweep_maps_flags_a_429_wrapped_in_all_providers_failed():
+    wrapped = MapsError("ALL_PROVIDERS_FAILED", "every provider failed")
+    wrapped.__cause__ = _http_429()
+    assert _rate_limited_after(wrapped)
+
+
+def test_sweep_maps_does_not_flag_other_failures():
+    assert not _rate_limited_after(MapsError("ALL_PROVIDERS_FAILED", "boom"))

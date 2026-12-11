@@ -127,8 +127,11 @@ _APPLY_PHASE_BUDGET_SECONDS = 20.0
 # Per-call timeout for the sweep's own maps client (the shared default is 10s).
 # The real watchdog against a hung provider now that there is no plan deadline: a
 # single `travel_time` — worst case one Google call plus three sequential TomTom
-# fallback calls — is bounded to ≤ 4 × 4s = 16s. A leg that times out is skipped
-# this cycle and retried next sweep (the reconcile is idempotent).
+# fallback calls — is bounded to ≤ 4 × 4s = 16s of waiting on the network. TomTom
+# pacing (0.4s) and 429 backoff (1s + 3s) add up to ~5.2s of sleeping per TomTom
+# call on top of that, so a route can take longer than 16s in total. A leg that
+# times out is skipped this cycle and retried next sweep (the reconcile is
+# idempotent).
 _SWEEP_MAPS_TIMEOUT_SECONDS = 4.0
 
 # Per-call timeout for the sweep's byAir client (the shared default is 30s). The
@@ -1527,10 +1530,18 @@ def finish_sweep(
     if rate_limited:
         # A 429 heals by itself: the next sweep retries, so only a drive that
         # is close is worth a message.
+        # Only a leg whose route failed is affected; other faults keep their notice.
         soon = now + _RATE_LIMIT_NOTICE_WINDOW
-        held = tuple(leg for leg in held if leg.when is not None and leg.when <= soon)
+        held = tuple(
+            leg
+            for leg in held
+            if "route failed" not in leg.reason or (leg.when is not None and leg.when <= soon)
+        )
     unplanned = _unplanned_notices(held, current_blocks or [], now=now)
-    lines = [_unplanned_line(leg, display_zone, rate_limited) for leg in unplanned]
+    lines = [
+        _unplanned_line(leg, display_zone, rate_limited and "route failed" in leg.reason)
+        for leg in unplanned
+    ]
     return build_sweep_payload(applied, skipped, drive_or_fly_questions, lines)
 
 

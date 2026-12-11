@@ -1069,7 +1069,7 @@ def test_unreadable_flight_hold_uses_retained_native_start():
     assert len(held) == 1 and held[0].not_before == desired.start
 
 
-def _rate_limited_notices(leg, minutes, monkeypatch):
+def _rate_limited_notices(leg, minutes, monkeypatch, current_blocks=()):
     monkeypatch.delenv("DRIVE_ENGINE_SHADOW", raising=False)
     applied = types.SimpleNamespace(
         added_meeting_legs=[],
@@ -1088,7 +1088,7 @@ def _rate_limited_notices(leg, minutes, monkeypatch):
         calendar=None,
         apply=lambda *a, **k: applied,
         held=(leg,),
-        current_blocks=[],
+        current_blocks=list(current_blocks),
         now=NOW + timedelta(minutes=minutes),
         rate_limited=True,
     )["data"]["message"]
@@ -1104,3 +1104,16 @@ def test_a_rate_limited_near_drive_names_the_router_not_byair(state_dir, monkeyp
     assert _rate_limited_notices(leg, 0, monkeypatch) is None
     message = _rate_limited_notices(leg, 60, monkeypatch)
     assert message is not None and "rate-limited" in message and "byAir" not in message
+
+
+def test_a_rate_limit_leaves_an_unrelated_fault_with_its_own_notice(state_dir, monkeypatch):
+    leg = replace(_held(when=NOW + timedelta(days=2)), reason="departure X: no origin")
+    assert _rate_limited_notices(leg, 0, monkeypatch) is None
+    message = _rate_limited_notices(leg, 60, monkeypatch)
+    assert message is not None and "no origin" in message and "rate-limited" not in message
+
+
+def test_a_rate_limit_keeps_an_existing_block_without_a_notice(state_dir, monkeypatch):
+    leg = _held(when=NOW + timedelta(hours=2))
+    block = _block(leg.identity, leg.kind)
+    assert [_rate_limited_notices(leg, m, monkeypatch, [block]) for m in (0, 60)] == [None] * 2

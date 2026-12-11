@@ -171,7 +171,8 @@ class TomTomClient:
 
     def _get(self, url: str) -> dict:
         """Paced GET; a 429 is retried with backoff, then re-raised."""
-        for backoff in (*_TOMTOM_429_BACKOFF_SECONDS, None):
+        backoffs = iter(_TOMTOM_429_BACKOFF_SECONDS)
+        while True:
             wait = self._last_call + _TOMTOM_MIN_INTERVAL_SECONDS - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
@@ -179,10 +180,10 @@ class TomTomClient:
             try:
                 return _get_json(url, self._timeout)
             except urllib.error.HTTPError as exc:
+                backoff = next(backoffs, None)
                 if exc.code != 429 or backoff is None:
                     raise
                 time.sleep(backoff)
-        raise AssertionError("unreachable")
 
     @classmethod
     def from_env(cls, *, env_var: str = "TOMTOM_API_KEY", timeout: float = 10.0) -> TomTomClient:
