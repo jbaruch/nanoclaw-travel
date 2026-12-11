@@ -635,3 +635,80 @@ def test_transient_vehicle_lookup_failure_keeps_published_alias(monkeypatch):
 
     result, _held = adjust([replace(block, vehicle=None)], [], [])
     assert [b.vehicle for b in result] == [None]
+
+
+def _alias_case(monkeypatch, busy_windows, vehicle_result, unavailable_calls=None):
+    from block_codec import ParsedBlock
+    from reconcile import DesiredBlock
+    from reconcile_sweep import _ev_adjuster
+
+    class Provider:
+        def __init__(self, **_kwargs):
+            pass
+
+        def vehicle(self, selector):
+            return vehicle_result
+
+        def estimate(self, *_args):
+            return None
+
+        def navigation(self):
+            return []
+
+        def unavailable(self):
+            if unavailable_calls is not None:
+                unavailable_calls.append(1)
+
+    monkeypatch.setattr(owner, "TeslaPlanning", Provider)
+    block = DesiredBlock(
+        "practice",
+        "meeting_outbound",
+        "Drive",
+        NOW + timedelta(hours=4),
+        NOW + timedelta(hours=5),
+        "Home",
+        "Pool",
+        1800,
+        NOW + timedelta(hours=5),
+    )
+    preferences = {
+        "schema_version": 1,
+        "stop_minutes": 30,
+        "reserve_percent": 10,
+        "cold_allowance_percent": 0,
+        "highway_allowance_percent": 0,
+        "default_vehicle": "OwnerCar",
+        "event_vehicles": {},
+        "person_vehicles": {},
+        "event_drivers": {},
+        "destination_charges": [],
+    }
+    adjust = _ev_adjuster(
+        {"ev_planning": preferences},
+        lambda *_: None,
+        {("Home", "Pool"): 20},
+        NOW,
+        busy_windows,
+    )
+    current = ParsedBlock(
+        generation="unified", identity="practice", kind="meeting_outbound", vehicle="Bradbury"
+    )
+    result, _held = adjust([block], [], [current])
+    return result
+
+
+def test_incomplete_calendar_read_keeps_published_alias(monkeypatch):
+    result = _alias_case(monkeypatch, None, None)
+    assert [b.vehicle for b in result] == ["Bradbury"]
+
+
+def test_provider_unavailable_keeps_published_alias(monkeypatch):
+    calls = []
+    result = _alias_case(monkeypatch, (), None, calls)
+    assert [b.vehicle for b in result] == ["Bradbury"]
+
+
+def test_resolved_selection_replaces_published_alias(monkeypatch):
+    # Selection ran with available inputs: the current resolution wins over the old alias.
+    result = _alias_case(monkeypatch, (), "OwnerCar")
+    assert [b.vehicle for b in result] == ["OwnerCar"]

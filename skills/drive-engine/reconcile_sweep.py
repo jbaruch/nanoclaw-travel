@@ -990,8 +990,8 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
         selected = {}
         resolved_selectors = {}
         unavailable_keys = set()
-        lookup_failed = set()
-        for block in blocks if len(blocks) <= MAX_LEGS and busy_windows is not None else ():
+        selection_skipped = len(blocks) > MAX_LEGS or busy_windows is None
+        for block in () if selection_skipped else blocks:
             if block.end <= now or block.start > now + FORECAST_HORIZON:
                 unavailable_keys.add((block.identity, block.kind))
                 continue
@@ -1006,7 +1006,6 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
                 resolved_selectors[selector] = vehicle
             else:
                 unavailable_keys.add((block.identity, block.kind))
-                lookup_failed.add((block.identity, block.kind))
 
         def distance(block):
             if block.route_key is not None:
@@ -1166,8 +1165,13 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
             # unchanged leg; only the alias field is filled in.
             if vehicle and block.vehicle != vehicle:
                 object.__setattr__(block, "vehicle", vehicle)
-            elif vehicle is None and block.vehicle is None and key in lookup_failed:
-                # A transient lookup failure must not clear a published alias.
+            elif (
+                vehicle is None
+                and block.vehicle is None
+                and (selection_skipped or key in unavailable_keys)
+            ):
+                # Unavailable inputs must not clear a published alias; only a
+                # selection that ran and resolved nothing clears it.
                 kept = next(
                     (
                         item.vehicle
