@@ -1067,3 +1067,40 @@ def test_unreadable_flight_hold_uses_retained_native_start():
     assert current is not None
     held = reconcile_sweep._unreadable_flight_holds([("unreadable", None)], [current])
     assert len(held) == 1 and held[0].not_before == desired.start
+
+
+def _rate_limited_notices(leg, minutes, monkeypatch):
+    monkeypatch.delenv("DRIVE_ENGINE_SHADOW", raising=False)
+    applied = types.SimpleNamespace(
+        added_meeting_legs=[],
+        material_updates=[],
+        created=0,
+        updated=0,
+        deleted=0,
+        converted=0,
+        deferred=0,
+        errors=[],
+        skipped_creations=[],
+    )
+    return reconcile_sweep.finish_sweep(
+        reconcile_sweep.ReconcilePlan(),
+        [],
+        calendar=None,
+        apply=lambda *a, **k: applied,
+        held=(leg,),
+        current_blocks=[],
+        now=NOW + timedelta(minutes=minutes),
+        rate_limited=True,
+    )["data"]["message"]
+
+
+def test_a_rate_limited_far_drive_stays_pending_without_a_notice(state_dir, monkeypatch):
+    leg = _held(when=NOW + timedelta(days=2))
+    assert [_rate_limited_notices(leg, m, monkeypatch) for m in (0, 60, 120)] == [None] * 3
+
+
+def test_a_rate_limited_near_drive_names_the_router_not_byair(state_dir, monkeypatch):
+    leg = _held(when=NOW + timedelta(hours=2, minutes=30))
+    assert _rate_limited_notices(leg, 0, monkeypatch) is None
+    message = _rate_limited_notices(leg, 60, monkeypatch)
+    assert message is not None and "rate-limited" in message and "byAir" not in message

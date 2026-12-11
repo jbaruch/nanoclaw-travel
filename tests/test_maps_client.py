@@ -620,3 +620,49 @@ def test_from_env_no_tomtom_when_key_absent(monkeypatch):
     monkeypatch.delenv("TOMTOM_API_KEY", raising=False)
     maps = MapsClient.from_env()
     assert maps._tomtom is None
+
+
+def _tomtom_429():
+    return urllib.error.HTTPError("https://fixture.invalid", 429, "slow down", Message(), None)
+
+
+def test_tomtom_retries_a_429_then_succeeds():
+    client = TomTomClient(SYNTH_TOMTOM_KEY)
+    with (
+        patch("maps_client.time.sleep") as sleep,
+        patch("maps_client._get_json", side_effect=[_tomtom_429(), {"ok": 1}]) as get,
+    ):
+        assert client._get("https://fixture.invalid") == {"ok": 1}
+    assert get.call_count == 2
+    assert 1.0 in [call.args[0] for call in sleep.call_args_list]
+
+
+def test_tomtom_gives_up_on_a_persistent_429_after_bounded_retries():
+    client = TomTomClient(SYNTH_TOMTOM_KEY)
+    with (
+        patch("maps_client.time.sleep"),
+        patch("maps_client._get_json", side_effect=_tomtom_429()) as get,
+        pytest.raises(urllib.error.HTTPError) as raised,
+    ):
+        client._get("https://fixture.invalid")
+    assert raised.value.code == 429 and get.call_count == 3
+
+
+def test_tomtom_does_not_retry_other_http_errors():
+    client = TomTomClient(SYNTH_TOMTOM_KEY)
+    err = urllib.error.HTTPError("https://fixture.invalid", 500, "boom", Message(), None)
+    with (
+        patch("maps_client.time.sleep"),
+        patch("maps_client._get_json", side_effect=err) as get,
+        pytest.raises(urllib.error.HTTPError),
+    ):
+        client._get("https://fixture.invalid")
+    assert get.call_count == 1
+
+
+def test_tomtom_calls_are_spaced():
+    client = TomTomClient(SYNTH_TOMTOM_KEY)
+    with patch("maps_client.time.sleep") as sleep, patch("maps_client._get_json", return_value={}):
+        client._get("https://fixture.invalid")
+        client._get("https://fixture.invalid")
+    assert sleep.call_count == 1 and 0 < sleep.call_args.args[0] <= 0.4

@@ -158,6 +158,8 @@ class _SweepMaps:
         self._estimates: dict[tuple[str, str], TravelTime] = {}
         self._failures: dict[tuple[str, str], tuple[str, str, bool]] = {}
         self._google_held = False
+        # TomTom answered 429 for some route this sweep (#435): transient.
+        self.rate_limited = False
         self.quota_unknown_pairs: set[tuple[str, str]] = set()
 
     def _hold_google(self) -> None:
@@ -188,6 +190,11 @@ class _SweepMaps:
                     origin, destination, on_google_quota=self._hold_google
                 )
         except (MapsError, urllib.error.URLError, TimeoutError) as exc:
+            if any(
+                isinstance(err, urllib.error.HTTPError) and err.code == 429
+                for err in (exc, exc.__cause__)
+            ):
+                self.rate_limited = True
             if self._google_held:
                 # TomTom alone cannot prove no route while Google is withheld.
                 self.quota_unknown_pairs.add(key)
@@ -1467,6 +1474,7 @@ def finish_sweep(
     current_blocks: list[ParsedBlock] | None = None,
     display_zone: str | None = None,
     now: datetime | None = None,
+    rate_limited: bool = False,
 ) -> dict:
     """Shadow-render or apply the plan, and return the sweep's stdout payload.
 
@@ -1492,7 +1500,10 @@ def finish_sweep(
 
     `held` and `current_blocks` feed the unplanned-drive notices (#334). They
     are chosen, and their state recorded, only on the LIVE path, after the
-    shadow return: a dry run must not mark a notice sent that it never sent."""
+    shadow return: a dry run must not mark a notice sent that it never sent.
+
+    `rate_limited` (the router answered 429 this sweep, #435) holds back notices
+    for drives still far off and names the real cause in the ones that go out."""
     if _shadow_mode():
         print(render_plan(plan), file=sys.stderr)
         for line in skipped:
@@ -1512,8 +1523,14 @@ def finish_sweep(
     for line in applied.errors:
         print(f"[drive-engine] error: {line}", file=sys.stderr)
 
-    unplanned = _unplanned_notices(held, current_blocks or [], now=now or datetime.now(UTC))
-    lines = [_unplanned_line(leg, display_zone) for leg in unplanned]
+    now = now or datetime.now(UTC)
+    if rate_limited:
+        # A 429 heals by itself: the next sweep retries, so only a drive that
+        # is close is worth a message.
+        soon = now + _RATE_LIMIT_NOTICE_WINDOW
+        held = tuple(leg for leg in held if leg.when is not None and leg.when <= soon)
+    unplanned = _unplanned_notices(held, current_blocks or [], now=now)
+    lines = [_unplanned_line(leg, display_zone, rate_limited) for leg in unplanned]
     return build_sweep_payload(applied, skipped, drive_or_fly_questions, lines)
 
 
@@ -2428,6 +2445,7 @@ def _run_sweep() -> dict:
             current_blocks=current_blocks,
             display_zone=operator_zone,
             now=now,
+            rate_limited=maps.rate_limited,
         )
     if active_ids is None and any(block.kind in _AIRPORT_KINDS for block in current_blocks):
         print(f"[drive-engine] {_INDEX_UNAVAILABLE}", file=sys.stderr)
@@ -2472,7 +2490,11 @@ _UNPLANNED_CHECK = {
 }
 
 
-def _unplanned_line(leg: HeldLeg, zone: str | None) -> str:
+# With the router rate-limited, a leg this far from its drive is not yet news.
+_RATE_LIMIT_NOTICE_WINDOW = timedelta(hours=3)
+
+
+def _unplanned_line(leg: HeldLeg, zone: str | None, rate_limited: bool = False) -> str:
     """One operator line for a drive the engine cannot plan: the drive, when,
     the reason after the leg's diagnostic tag, and what to do about it.
     An overlap notice (#391) is its own complete line."""
@@ -2489,6 +2511,12 @@ def _unplanned_line(leg: HeldLeg, zone: str | None) -> str:
         when = f" ({local.strftime('%a %b %d, %H:%M')})"
     reason = leg.reason.split(": ", 1)[1] if ": " in leg.reason else leg.reason
     check = _UNPLANNED_CHECK.get(leg.kind.split("_", 1)[0], "the trip's details")
+    if rate_limited:
+        return (
+            f"Couldn't plan {leg.summary}{when}: the routing service is rate-limited "
+            "or out of quota. The next sweep retries; add the drive to the calendar "
+            "yourself if it is urgent."
+        )
     return (
         f"Couldn't plan {leg.summary}{when}: {reason}. "
         f"Check {check}, or add the drive to the calendar yourself."
