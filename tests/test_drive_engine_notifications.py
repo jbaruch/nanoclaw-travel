@@ -153,7 +153,7 @@ def test_the_absolute_floor_never_drops_below_the_patch_gate():
     the change never reaches apply_plan and the alert would promise a heads-up
     the sweep cannot deliver."""
     assert reconcile_module._MATERIAL_UPDATE_FLOOR_SECONDS >= (
-        reconcile_module._BASELINE_SHIFT_TOLERANCE_SECONDS
+        reconcile_module._PLAN_BUFFER_MIN_SECONDS
     )
 
 
@@ -191,10 +191,10 @@ def test_an_alerting_swing_reaches_apply_plan():
 
 
 def test_a_swing_over_the_patch_gate_but_under_the_alert_floor_patches_silently():
-    # 120s clears the reconcile's patch tolerance, so the calendar IS corrected —
+    # 360s clears the 5 min plan buffer, so the calendar IS corrected —
     # it just no longer earns an interruption. This is the band the alert floor
     # opened up between "worth fixing" and "worth saying".
-    plan = plan_reconcile([_desired("m1", "meeting_return", 720)], [_current(600)])
+    plan = plan_reconcile([_desired("m1", "meeting_return", 960)], [_current(600)])
     assert len(plan.updates) == 1
     result = apply_plan(
         plan,
@@ -208,7 +208,7 @@ def test_a_swing_over_the_patch_gate_but_under_the_alert_floor_patches_silently(
 
 
 def test_sub_tolerance_change_produces_no_update_and_no_alert():
-    # A 60s swing is below the patch gate, so plan_reconcile emits NO update — it
+    # A 60s swing is below the plan buffer, so plan_reconcile emits NO update — it
     # never reaches apply_plan, so there is nothing to alert. The alert floor and
     # the patch gate agree, so a "material" claim never outruns the reconcile.
     plan = plan_reconcile([_desired("m1", "meeting_return", 660)], [_current(600)])

@@ -10,8 +10,11 @@ converted (create + delete legacy), including both halves of a dual-id codeshare
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "skills" / "travel-core"))
@@ -20,6 +23,7 @@ sys.path.insert(0, str(REPO_ROOT / "skills" / "drive-engine"))
 from block_codec import GEN_UNIFIED, ParsedBlock  # noqa: E402
 from reconcile import (  # noqa: E402
     DesiredBlock,
+    plan_buffer_seconds,
     plan_reconcile,
 )
 
@@ -199,11 +203,10 @@ def _baseline_block(identity, baseline_seconds):
     )
 
 
-def test_baseline_jitter_below_tolerance_is_noop():
-    """#164: a sub-2-min routing-jitter swing in baseline_seconds is NOT an update.
-    Comparing exactly made every sweep re-shift all legs, and a sweep killed
-    mid-write duplicated them. desired baseline 1800, current off by 46s (observed
-    jitter) → no-op."""
+def test_baseline_jitter_below_buffer_is_noop():
+    """#164: routing jitter in baseline_seconds is NOT an update. Comparing exactly
+    made every sweep re-shift all legs. desired baseline 1800 (buffer = the 5 min
+    floor), current off by 46s (observed jitter) -> no-op."""
     ident = "STN-CPH-20200712T0900Z"
     plan = plan_reconcile(
         [desired(ident, anchor=_dt(8), origin="X")], [_baseline_block(ident, 1846)]
@@ -211,15 +214,57 @@ def test_baseline_jitter_below_tolerance_is_noop():
     assert plan.is_noop
 
 
-def test_baseline_change_at_tolerance_triggers_update():
-    """A change of exactly the 120s tolerance (a real traffic shift, not jitter)
-    still updates."""
+def test_baseline_change_at_buffer_is_noop():
+    """A change of exactly the plan buffer (5 min on a 30 min drive) is ignored."""
     ident = "STN-CPH-20200712T0900Z"
     plan = plan_reconcile(
-        [desired(ident, anchor=_dt(8), origin="X")], [_baseline_block(ident, 1800 - 120)]
+        [desired(ident, anchor=_dt(8), origin="X")], [_baseline_block(ident, 1800 - 300)]
     )
-    assert len(plan.updates) == 1
-    assert plan.updates[0].event_id == "e1"
+    assert plan.is_noop
+
+
+def test_baseline_change_just_over_buffer_updates():
+    ident = "STN-CPH-20200712T0900Z"
+    plan = plan_reconcile(
+        [desired(ident, anchor=_dt(8), origin="X")], [_baseline_block(ident, 1800 - 301)]
+    )
+    assert [u.event_id for u in plan.updates] == ["e1"]
+
+
+def test_buffer_is_taken_from_the_planned_drive_not_the_new_one():
+    """Planned 6000s (unclamped buffer 600s) -> 6601s is just over 10% of the
+    PLAN and updates; the new duration's own buffer (660s) would swallow it."""
+    ident = "STN-CPH-20200712T0900Z"
+    new = replace(desired(ident, anchor=_dt(8), origin="X"), baseline_seconds=6601)
+    assert [u.event_id for u in plan_reconcile([new], [_baseline_block(ident, 6000)]).updates] == [
+        "e1"
+    ]
+    at = replace(new, baseline_seconds=6600)
+    assert plan_reconcile([at], [_baseline_block(ident, 6000)]).is_noop
+
+
+def test_baseline_change_just_under_buffer_is_noop():
+    ident = "STN-CPH-20200712T0900Z"
+    plan = plan_reconcile(
+        [desired(ident, anchor=_dt(8), origin="X")], [_baseline_block(ident, 1800 - 299)]
+    )
+    assert plan.is_noop
+
+
+@pytest.mark.parametrize(
+    "planned, buffer",
+    [
+        (60, 300),  # tiny drive: clamped up to 5 min
+        (3000, 300),  # 10% = exactly the 5 min floor
+        (3001, 300),  # just above the floor edge (int truncation)
+        (3600, 360),  # unclamped: 10%
+        (11999, 1199),  # just under the 20 min cap
+        (12000, 1200),  # 10% = exactly the 20 min cap
+        (36000, 1200),  # long drive: clamped down to 20 min
+    ],
+)
+def test_plan_buffer_is_ten_percent_clamped_to_5_20_minutes(planned, buffer):
+    assert plan_buffer_seconds(planned) == buffer
 
 
 # --- G1: duplicate storm collapses ------------------------------------------
