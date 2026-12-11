@@ -1154,7 +1154,17 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
             for block in blocks
             if (block.identity, block.kind) in retained
         ]
-        return [block for block in adjusted if (block.identity, block.kind) not in retained], held
+        stamped = []
+        for block in adjusted:
+            if (block.identity, block.kind) in retained:
+                continue
+            vehicle = selected.get((block.identity, block.kind))
+            # Keep the adjuster's block object. Callers pin identity for an
+            # unchanged leg; only the alias field is filled in.
+            if vehicle and block.vehicle != vehicle:
+                object.__setattr__(block, "vehicle", vehicle)
+            stamped.append(block)
+        return stamped, held
 
     return adjust
 

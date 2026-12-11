@@ -72,6 +72,9 @@ class DesiredBlock:
     gps_seam: str = ""
     # Sweep-local airport route that supplied baseline_seconds, not calendar labels.
     route_key: tuple[str, str] | None = None
+    # Canonical Tessie alias for this leg, when the sweep resolved one. Notice-facing
+    # for the charge reader via extendedProperties.shared; absent means unresolved.
+    vehicle: str | None = None
 
 
 @dataclass(frozen=True)

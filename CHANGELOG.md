@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.48 — 2026-12-11
+
+- Write the resolved Tessie vehicle alias on a drive block as `extendedProperties.shared.tessie_vehicle`, and clear that key on patch when the leg no longer resolves. Private `dengine_*` state is unchanged.
+
 ## 0.3.45 — 2026-12-08
 
 - Keep Drive Engine route durations across sweeps for 24 hours and ask Google again only for new pairs, expired entries, or drives starting within two hours, so the daily Distance Matrix quota is no longer spent re-asking about distant drives every 30 minutes (#437).

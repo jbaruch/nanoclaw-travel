@@ -301,6 +301,72 @@ def test_horizon_and_unrelated_charge_rows_do_not_start_extra_provider_reads(mon
     assert result[0].start == block.start - timedelta(minutes=30)
     assert result[1] is far
     assert calls == ["Car"]
+    assert result[0].vehicle == "Car"
+
+
+def test_person_vehicle_alias_is_stamped_for_the_charge_reader(monkeypatch):
+    from dataclasses import replace
+
+    from calendar_apply import build_create_args
+    from reconcile import DesiredBlock
+    from reconcile_sweep import _ev_adjuster
+
+    class Provider:
+        def __init__(self, **_kwargs):
+            pass
+
+        def vehicle(self, selector):
+            return "Bradbury" if selector == "Bradbury" else None
+
+        def estimate(self, *_args):
+            return None
+
+        def navigation(self):
+            return []
+
+        def unavailable(self):
+            pass
+
+    monkeypatch.setattr(owner, "TeslaPlanning", Provider)
+    assigned = DesiredBlock(
+        "practice",
+        "meeting_outbound",
+        "Drive",
+        NOW + timedelta(hours=4),
+        NOW + timedelta(hours=5),
+        "Home",
+        "Pool",
+        1800,
+        NOW + timedelta(hours=5),
+    )
+    unresolved = replace(assigned, identity="other")
+    preferences = {
+        "schema_version": 1,
+        "stop_minutes": 30,
+        "reserve_percent": 10,
+        "cold_allowance_percent": 0,
+        "highway_allowance_percent": 0,
+        "default_vehicle": "OwnerCar",
+        "event_vehicles": {},
+        "person_vehicles": {"Sam": "Bradbury"},
+        "event_drivers": {"practice": "Sam"},
+        "destination_charges": [],
+    }
+    adjust = _ev_adjuster(
+        {"ev_planning": preferences}, lambda *_: None, {("Home", "Pool"): 20}, NOW
+    )
+    result, held = adjust([assigned, unresolved], [], [])
+    assert held == []
+    by_id = {block.identity: block for block in result}
+    assert by_id["practice"].vehicle == "Bradbury"
+    shared = build_create_args(by_id["practice"], calendar_id="primary")["extendedProperties"]
+    assert shared["shared"]["tessie_vehicle"] == "Bradbury"
+    assert "tessie_vehicle" not in shared["private"]
+    assert by_id["other"].vehicle is None
+    assert (
+        "shared"
+        not in build_create_args(by_id["other"], calendar_id="primary")["extendedProperties"]
+    )
 
 
 def test_installed_prefixed_consumer_never_uses_a_source_clone_provider(tmp_path, monkeypatch):

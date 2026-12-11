@@ -108,6 +108,28 @@ def test_create_args_description_is_the_human_route():
     assert args["description"] == "Home → Pool"
 
 
+def test_create_args_carry_resolved_tessie_vehicle_on_shared():
+    args = build_create_args(replace(_desired(), vehicle="Bradbury"), calendar_id="primary")
+    assert args["extendedProperties"]["shared"] == {"tessie_vehicle": "Bradbury"}
+    assert "tessie_vehicle" not in args["extendedProperties"]["private"]
+    event = {"id": "evt-bradbury", "extendedProperties": args["extendedProperties"]}
+    parsed = parse_block(event)
+    assert parsed is not None and parsed.identity == "m1"
+
+
+def test_create_args_omit_shared_when_vehicle_unresolved():
+    args = build_create_args(_desired(), calendar_id="primary")
+    assert "shared" not in args["extendedProperties"]
+
+
+def test_patch_clears_stale_tessie_vehicle_when_unresolved():
+    from calendar_apply import build_patch_args
+
+    args = build_patch_args(_desired(), event_id="old1", calendar_id="primary")
+    assert args["extendedProperties"]["shared"] == {"tessie_vehicle": None}
+    assert args["extendedProperties"]["private"]["dengine_leg"] == "m1"
+
+
 def test_create_args_round_trip_through_parse_block():
     # The created event's extendedProperties round-trips back through the reader.
     args = build_create_args(_desired(), calendar_id="primary")
