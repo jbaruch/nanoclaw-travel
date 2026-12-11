@@ -159,6 +159,7 @@ def plan_buffer_seconds(planned_seconds: int) -> int:
         )
     )
 
+
 # A shifted block only ALERTS the operator when the routed drive duration changed
 # by at least this fraction of its prior value — a material traffic swing worth a
 # "leave earlier/later" heads-up, versus the routine sub-tolerance re-times that
@@ -285,7 +286,8 @@ def material_update_delta(
       - the drive begins within `_MATERIAL_UPDATE_HORIZON`. Further out the
         number is provisional and will move again before it matters.
       - a swing of at least `_MATERIAL_UPDATE_FLOOR_SECONDS` — big enough to
-        change what the operator does, and (being >= the plan buffer) big enough that an Update was actually scheduled.
+        change what the operator does, and (being > the plan buffer) big enough
+        that an Update was actually scheduled.
       - a swing of at least `_MATERIAL_UPDATE_FRACTION` of the prior duration —
         a proportionally real traffic change, not a large absolute move on an
         already-long drive.
@@ -326,11 +328,9 @@ def _needs_update(current: ParsedBlock, desired: DesiredBlock) -> bool:
             desired.origin, desired.destination, desired.charging_note
         ):
             return True
-        if (
-            current.duration_seconds is None
-            or abs(current.duration_seconds - desired_seconds)
-            >= plan_buffer_seconds(desired_seconds)
-        ):
+        if current.duration_seconds is None or abs(
+            current.duration_seconds - desired_seconds
+        ) > plan_buffer_seconds(current.duration_seconds):
             return True
     if (
         current.anchor != desired.anchor
@@ -350,12 +350,12 @@ def _needs_update(current: ParsedBlock, desired: DesiredBlock) -> bool:
     ):
         return True
     # A block whose baseline didn't parse can't be compared — re-shift it to a
-    # well-formed block. Otherwise update only on a meaningful (>= tolerance)
+    # well-formed block. Otherwise update only on a meaningful (> plan buffer)
     # drive-duration change, ignoring routing jitter (#164).
     if current.baseline_seconds is None:
         return True
     drift = abs(current.baseline_seconds - desired.baseline_seconds)
-    return drift >= plan_buffer_seconds(desired.baseline_seconds)
+    return drift > plan_buffer_seconds(current.baseline_seconds)
 
 
 def _done_by(block: ParsedBlock) -> datetime | None:

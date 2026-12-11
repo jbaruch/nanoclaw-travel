@@ -10,6 +10,7 @@ converted (create + delete legacy), including both halves of a dual-id codeshare
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -213,14 +214,33 @@ def test_baseline_jitter_below_buffer_is_noop():
     assert plan.is_noop
 
 
-def test_baseline_change_at_buffer_triggers_update():
-    """A change of exactly the plan buffer (5 min on a 30 min drive) updates."""
+def test_baseline_change_at_buffer_is_noop():
+    """A change of exactly the plan buffer (5 min on a 30 min drive) is ignored."""
     ident = "STN-CPH-20200712T0900Z"
     plan = plan_reconcile(
         [desired(ident, anchor=_dt(8), origin="X")], [_baseline_block(ident, 1800 - 300)]
     )
-    assert len(plan.updates) == 1
-    assert plan.updates[0].event_id == "e1"
+    assert plan.is_noop
+
+
+def test_baseline_change_just_over_buffer_updates():
+    ident = "STN-CPH-20200712T0900Z"
+    plan = plan_reconcile(
+        [desired(ident, anchor=_dt(8), origin="X")], [_baseline_block(ident, 1800 - 301)]
+    )
+    assert [u.event_id for u in plan.updates] == ["e1"]
+
+
+def test_buffer_is_taken_from_the_planned_drive_not_the_new_one():
+    """Planned 6000s (unclamped buffer 600s) -> 6601s is just over 10% of the
+    PLAN and updates; the new duration's own buffer (660s) would swallow it."""
+    ident = "STN-CPH-20200712T0900Z"
+    new = replace(desired(ident, anchor=_dt(8), origin="X"), baseline_seconds=6601)
+    assert [u.event_id for u in plan_reconcile([new], [_baseline_block(ident, 6000)]).updates] == [
+        "e1"
+    ]
+    at = replace(new, baseline_seconds=6600)
+    assert plan_reconcile([at], [_baseline_block(ident, 6000)]).is_noop
 
 
 def test_baseline_change_just_under_buffer_is_noop():
