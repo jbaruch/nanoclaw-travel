@@ -228,7 +228,7 @@ def test_actual_route_failed_middle_enters_engine_ev_continuity(monkeypatch, cas
 
 def test_navigation_span_change_updates_without_redefining_route_baseline():
     prior = replace(base(), kind="meeting_return", charging_note="Car navigation ETA")
-    desired = replace(prior, end=prior.end + timedelta(minutes=3))
+    desired = replace(prior, end=prior.end + timedelta(minutes=7))
     patch = reconcile(prior, desired)
     assert patch["extendedProperties"]["private"]["dengine_b"] == "3600"
     assert patch["end"]["dateTime"] == desired.end.isoformat()

@@ -139,17 +139,25 @@ class ReconcilePlan:
         return not (self.creates or self.updates or self.deletes)
 
 
-# A matched block is only shifted when its routed drive duration changed by at
-# least this much. The maps route returns a slightly different `baseline_seconds`
-# on every sweep (traffic recomputation jitter — observed 1–46s swings for an
-# unchanged leg); comparing exactly made every sweep re-shift all ~15 legs. That
-# churn drove the #164 duplicate storm back when a shift was a recreate-then-
-# delete (a sweep killed between the create and the delete duplicated the leg).
-# Shifts are now an in-place PATCH (calendar_apply) so they can no longer
-# duplicate, but re-patching every leg every sweep for sub-minute noise is still
-# pointless churn — so ignore it. 2 min is well above the jitter yet still
-# catches a real traffic change (which moves the leave-by enough to matter).
-_BASELINE_SHIFT_TOLERANCE_SECONDS = 120
+# A matched block is only shifted when its routed drive duration moved by more
+# than the plan buffer: 10% of the planned drive, clamped to 5-20 minutes. The
+# maps route returns a slightly different `baseline_seconds` on every sweep
+# (traffic jitter), and re-patching every leg every sweep for noise is churn
+# (#164). Scaling with the drive keeps a 15-minute hop sensitive to a real
+# delay while a 3-hour drive isn't re-timed for a few minutes' drift (#436).
+_PLAN_BUFFER_FRACTION = 0.10
+_PLAN_BUFFER_MIN_SECONDS = 300
+_PLAN_BUFFER_MAX_SECONDS = 1200
+
+
+def plan_buffer_seconds(planned_seconds: int) -> int:
+    """Change in a planned drive's duration to ignore: 10%, clamped to 5-20 min."""
+    return int(
+        min(
+            _PLAN_BUFFER_MAX_SECONDS,
+            max(_PLAN_BUFFER_MIN_SECONDS, planned_seconds * _PLAN_BUFFER_FRACTION),
+        )
+    )
 
 # A shifted block only ALERTS the operator when the routed drive duration changed
 # by at least this fraction of its prior value — a material traffic swing worth a
@@ -164,7 +172,7 @@ _MATERIAL_UPDATE_FRACTION = 0.10
 # minutes earlier" reached the operator. Ten minutes is the point where the
 # advice changes what someone actually does.
 #
-# MUST stay >= `_BASELINE_SHIFT_TOLERANCE_SECONDS`: below that the reconcile
+# MUST stay >= `_PLAN_BUFFER_MIN_SECONDS`: below that the reconcile
 # schedules no Update at all, so the change never reaches `apply_plan` to be
 # notified and the alert would promise a heads-up the sweep cannot deliver.
 _MATERIAL_UPDATE_FLOOR_SECONDS = 600
@@ -277,8 +285,7 @@ def material_update_delta(
       - the drive begins within `_MATERIAL_UPDATE_HORIZON`. Further out the
         number is provisional and will move again before it matters.
       - a swing of at least `_MATERIAL_UPDATE_FLOOR_SECONDS` — big enough to
-        change what the operator does, and (being >= the reconcile's patch
-        tolerance) big enough that an Update was actually scheduled.
+        change what the operator does, and (being >= the plan buffer) big enough that an Update was actually scheduled.
       - a swing of at least `_MATERIAL_UPDATE_FRACTION` of the prior duration —
         a proportionally real traffic change, not a large absolute move on an
         already-long drive.
@@ -311,6 +318,7 @@ def _needs_update(current: ParsedBlock, desired: DesiredBlock) -> bool:
         parse_ev_note(current.description, current.origin, current.destination) is not None
     )
     if desired.charging_note is not None or had_ev_note:
+        desired_seconds = int((desired.end - desired.start).total_seconds())
         # Add/change/remove a known EV allowance even when its minute-sized
         # duration is below the ordinary traffic jitter threshold. Repeated
         # identical renders remain a no-op; schema-1 private state is unchanged.
@@ -320,8 +328,8 @@ def _needs_update(current: ParsedBlock, desired: DesiredBlock) -> bool:
             return True
         if (
             current.duration_seconds is None
-            or abs(current.duration_seconds - int((desired.end - desired.start).total_seconds()))
-            >= _BASELINE_SHIFT_TOLERANCE_SECONDS
+            or abs(current.duration_seconds - desired_seconds)
+            >= plan_buffer_seconds(desired_seconds)
         ):
             return True
     if (
@@ -347,7 +355,7 @@ def _needs_update(current: ParsedBlock, desired: DesiredBlock) -> bool:
     if current.baseline_seconds is None:
         return True
     drift = abs(current.baseline_seconds - desired.baseline_seconds)
-    return drift >= _BASELINE_SHIFT_TOLERANCE_SECONDS
+    return drift >= plan_buffer_seconds(desired.baseline_seconds)
 
 
 def _done_by(block: ParsedBlock) -> datetime | None:
