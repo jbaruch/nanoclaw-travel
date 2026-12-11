@@ -16,6 +16,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from pathlib import Path
+from typing import cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
@@ -31,7 +32,7 @@ from block_codec import ParsedBlock, parse_block  # noqa: E402
 from calendar_apply import build_create_args  # noqa: E402
 from flight_identity import TRIPIT, Flight  # noqa: E402
 from itinerary import AttendancePresence, Itinerary  # noqa: E402
-from maps_client import MapsError, TravelTime  # noqa: E402
+from maps_client import MapsClient, MapsError, TravelTime  # noqa: E402
 from meeting_source import TripPresence  # noqa: E402
 from reconcile import Create, Delete, DesiredBlock, ReconcilePlan  # noqa: E402
 from reconcile_sweep import (  # noqa: E402
@@ -1678,3 +1679,32 @@ def test_sweep_keeps_only_gps_confirmed_departure_when_fix_is_gone(gps_confirmed
     ).plan
     assert (not plan.deletes) is gps_confirmed
     assert not any(entry.desired.identity == departure_key for entry in plan.creates)
+
+
+def _http_429():
+    return HTTPError("https://api.tomtom.com", 429, "Too Many Requests", Message(), None)
+
+
+def _rate_limited_after(raised):
+    class Maps:
+        def travel_time(self, *_args, **_kwargs):
+            raise raised
+
+    maps = reconcile_sweep._SweepMaps(cast(MapsClient, Maps()))
+    with pytest.raises(Exception):  # noqa: B017
+        maps.travel_time("A", "B")
+    return bool(maps.rate_limited_pairs)
+
+
+def test_sweep_maps_flags_a_raw_tomtom_429():
+    assert _rate_limited_after(_http_429())
+
+
+def test_sweep_maps_flags_a_429_wrapped_in_all_providers_failed():
+    wrapped = MapsError("ALL_PROVIDERS_FAILED", "every provider failed")
+    wrapped.__cause__ = _http_429()
+    assert _rate_limited_after(wrapped)
+
+
+def test_sweep_maps_does_not_flag_other_failures():
+    assert not _rate_limited_after(MapsError("ALL_PROVIDERS_FAILED", "boom"))

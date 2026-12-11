@@ -93,6 +93,9 @@ class HeldLeg:
     when: datetime | None
     reason: str
     announce: bool = True
+    # The (origin, destination) whose route failed; a router 429 on it (#435)
+    # makes the leg wait for the next sweep instead of alerting.
+    route: tuple[str, str] | None = None
     # Source-proved earliest departure; None never invents a route duration.
     not_before: datetime | None = None
     # An overlap notice (#391): the plan without the overlap, for a landing

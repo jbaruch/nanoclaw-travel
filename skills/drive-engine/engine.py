@@ -186,6 +186,14 @@ def _implausible(side: str, leg: ConcreteLeg, drive: timedelta, origin: str, des
     )
 
 
+def _note_failed(
+    failed_routes: dict[str, tuple[str, str]] | None, leg: ConcreteLeg, pair: tuple[str, str]
+) -> None:
+    """Remember which route a leg's failure came from, so its held leg can say."""
+    if failed_routes is not None:
+        failed_routes[leg_identity(leg)] = pair
+
+
 def _build_departure(
     leg: ConcreteLeg,
     *,
@@ -197,6 +205,7 @@ def _build_departure(
     boarding_present: BoardingPresentFn,
     airport_info: dict[str, AirportInfo],
     meeting: PostarrivalMeeting | None = None,
+    failed_routes: dict[str, tuple[str, str]] | None = None,
 ) -> Built:
     anchor = leg.anchor
     assert anchor is not None and leg.dest_airport is not None
@@ -210,6 +219,7 @@ def _build_departure(
         return None, f"departure {leg_identity(leg)}: no origin (position_at unresolved)", True
     approx = route_when(route, planned.address, dest_point, arrives=anchor)
     if approx is None or approx < timedelta(0):
+        _note_failed(failed_routes, leg, (planned.address, dest_point))
         return None, f"departure {leg_identity(leg)}: origin route failed", True
     leave_by = anchor - approx
     resolved = resolve_leg_origin(
@@ -226,6 +236,7 @@ def _build_departure(
     route_key = (origin, dest_point)
     drive = route_when(route, *route_key, arrives=anchor)
     if drive is None or drive < timedelta(0):
+        _note_failed(failed_routes, leg, route_key)
         return None, f"departure {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
         return None, _implausible("departure", leg, drive, origin, dest), True
@@ -265,6 +276,7 @@ def _build_arrival(
     route: RouteFn,
     boarding_present: BoardingPresentFn,
     airport_info: dict[str, AirportInfo],
+    failed_routes: dict[str, tuple[str, str]] | None = None,
 ) -> Built:
     anchor = leg.anchor
     assert anchor is not None and leg.origin_airport is not None
@@ -287,6 +299,7 @@ def _build_arrival(
     route_key = (origin_point, destination)
     drive = route_when(route, *route_key, starts=anchor)
     if drive is None:
+        _note_failed(failed_routes, leg, route_key)
         return None, f"arrival {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
         return None, _implausible("arrival", leg, drive, origin, destination), True
@@ -485,7 +498,11 @@ def _stop_departure_path(
 
 
 def _build_transfer(
-    leg: ConcreteLeg, *, route: RouteFn, airport_info: dict[str, AirportInfo]
+    leg: ConcreteLeg,
+    *,
+    route: RouteFn,
+    airport_info: dict[str, AirportInfo],
+    failed_routes: dict[str, tuple[str, str]] | None = None,
 ) -> Built:
     assert leg.origin_airport is not None and leg.dest_airport is not None
     assert leg.window_start is not None and leg.window_end is not None
@@ -497,6 +514,7 @@ def _build_transfer(
     )
     drive = route_when(route, *route_key, arrives=leg.window_end)
     if drive is None:
+        _note_failed(failed_routes, leg, route_key)
         return None, f"transfer {leg_identity(leg)}: route failed", True
     if drive > MAX_AIRPORT_DRIVE:
         return None, _implausible("transfer", leg, drive, origin, dest), True
@@ -529,7 +547,11 @@ _LEG_KIND_NAME = {
 }
 
 
-def _held_leg(concrete: ConcreteLeg, reason: str) -> HeldLeg:
+def _held_leg(
+    concrete: ConcreteLeg,
+    reason: str,
+    route: tuple[str, str] | None = None,
+) -> HeldLeg:
     when = concrete.window_end if concrete.kind is LegKind.AIRPORT_TRANSFER else concrete.anchor
     return HeldLeg(
         identity=leg_identity(concrete),
@@ -537,6 +559,7 @@ def _held_leg(concrete: ConcreteLeg, reason: str) -> HeldLeg:
         summary=_summary(concrete),
         when=when,
         reason=reason,
+        route=route,
         not_before=concrete.window_start
         if concrete.kind is LegKind.AIRPORT_TRANSFER
         else concrete.anchor
@@ -676,6 +699,7 @@ def build_reconcile_plan(
             guards.append(guard)
             arrivals[flight.arr_airport, flight.effective_arr] = guard
 
+    failed_routes: dict[str, tuple[str, str]] = {}
     for chain in chains:
         contexts = build_pair_contexts(chain, schedule=schedule, left_terminal=left_terminal)
         planned_legs = plan_chain_legs(chain, contexts)
@@ -746,7 +770,7 @@ def build_reconcile_plan(
                     held.append(_held_leg(concrete, diag))
                     continue
                 block, diag, hold = _build_transfer(
-                    concrete, route=route, airport_info=airport_info
+                    concrete, route=route, airport_info=airport_info, failed_routes=failed_routes
                 )
             elif planned.kind is LegKind.AIRPORT_DEPARTURE:
                 flight = planned.to_flight
@@ -774,6 +798,7 @@ def build_reconcile_plan(
                     boarding_present=boarding_present,
                     airport_info=airport_info,
                     meeting=meeting,
+                    failed_routes=failed_routes,
                 )
                 if hold and meeting is not None:
                     hold = _hold_stop_departure(
@@ -798,13 +823,16 @@ def build_reconcile_plan(
                     route=route,
                     boarding_present=boarding_present,
                     airport_info=airport_info,
+                    failed_routes=failed_routes,
                 )
             if block is not None:
                 desired.append(block)
             if diag is not None:
                 skipped.append(diag)
                 if hold:
-                    held.append(_held_leg(concrete, diag))
+                    held.append(
+                        _held_leg(concrete, diag, failed_routes.get(leg_identity(concrete)))
+                    )
 
     if extra_desired:
         desired.extend(

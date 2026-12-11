@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,6 +69,11 @@ _NO_ROUTE_STATUSES = frozenset(
     {"NOT_FOUND", "ZERO_RESULTS", "TOMTOM_GEOCODE_ZERO_RESULTS", "TOMTOM_ZERO_RESULTS"}
 )
 MapsProvider = Literal["google", "tomtom"]
+
+# TomTom answers 429 when a sweep fires its routes back to back (#435): space
+# the calls, and on a 429 wait and retry a couple of times before giving up.
+_TOMTOM_MIN_INTERVAL_SECONDS = 0.4
+_TOMTOM_429_BACKOFF_SECONDS = (1.0, 3.0)
 
 
 class MapsError(Exception):
@@ -161,6 +167,23 @@ class TomTomClient:
             )
         self._api_key = api_key
         self._timeout = timeout
+        self._last_call = 0.0
+
+    def _get(self, url: str) -> dict:
+        """Paced GET; a 429 is retried with backoff, then re-raised."""
+        backoffs = iter(_TOMTOM_429_BACKOFF_SECONDS)
+        while True:
+            wait = self._last_call + _TOMTOM_MIN_INTERVAL_SECONDS - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self._last_call = time.monotonic()
+            try:
+                return _get_json(url, self._timeout)
+            except urllib.error.HTTPError as exc:
+                backoff = next(backoffs, None)
+                if exc.code != 429 or backoff is None:
+                    raise
+                time.sleep(backoff)
 
     @classmethod
     def from_env(cls, *, env_var: str = "TOMTOM_API_KEY", timeout: float = 10.0) -> TomTomClient:
@@ -201,7 +224,7 @@ class TomTomClient:
         encoded = urllib.parse.quote(query, safe="")
         params = urllib.parse.urlencode({"key": self._api_key, "limit": 1})
         url = f"{_TOMTOM_GEOCODE_ENDPOINT}/{encoded}.json?{params}"
-        payload = _get_json(url, self._timeout)
+        payload = self._get(url)
 
         results = payload.get("results")
         if not results:
@@ -238,7 +261,7 @@ class TomTomClient:
             }
         )
         url = f"{_TOMTOM_ROUTE_ENDPOINT}/{path}/json?{params}"
-        payload = _get_json(url, self._timeout)
+        payload = self._get(url)
 
         routes = payload.get("routes")
         if not routes:

@@ -127,8 +127,11 @@ _APPLY_PHASE_BUDGET_SECONDS = 20.0
 # Per-call timeout for the sweep's own maps client (the shared default is 10s).
 # The real watchdog against a hung provider now that there is no plan deadline: a
 # single `travel_time` — worst case one Google call plus three sequential TomTom
-# fallback calls — is bounded to ≤ 4 × 4s = 16s. A leg that times out is skipped
-# this cycle and retried next sweep (the reconcile is idempotent).
+# fallback calls — is bounded to ≤ 4 × 4s = 16s of waiting on the network. TomTom
+# pacing (0.4s) and 429 backoff (1s + 3s) add up to ~5.2s of sleeping per TomTom
+# call on top of that, so a route can take longer than 16s in total. A leg that
+# times out is skipped this cycle and retried next sweep (the reconcile is
+# idempotent).
 _SWEEP_MAPS_TIMEOUT_SECONDS = 4.0
 
 # Per-call timeout for the sweep's byAir client (the shared default is 30s). The
@@ -158,6 +161,8 @@ class _SweepMaps:
         self._estimates: dict[tuple[str, str], TravelTime] = {}
         self._failures: dict[tuple[str, str], tuple[str, str, bool]] = {}
         self._google_held = False
+        # Routes TomTom answered 429 for this sweep (#435): transient.
+        self.rate_limited_pairs: set[tuple[str, str]] = set()
         self.quota_unknown_pairs: set[tuple[str, str]] = set()
 
     def _hold_google(self) -> None:
@@ -188,6 +193,11 @@ class _SweepMaps:
                     origin, destination, on_google_quota=self._hold_google
                 )
         except (MapsError, urllib.error.URLError, TimeoutError) as exc:
+            if any(
+                isinstance(err, urllib.error.HTTPError) and err.code == 429
+                for err in (exc, exc.__cause__)
+            ):
+                self.rate_limited_pairs.add(key)
             if self._google_held:
                 # TomTom alone cannot prove no route while Google is withheld.
                 self.quota_unknown_pairs.add(key)
@@ -1467,6 +1477,7 @@ def finish_sweep(
     current_blocks: list[ParsedBlock] | None = None,
     display_zone: str | None = None,
     now: datetime | None = None,
+    rate_limited_pairs: frozenset[tuple[str, str]] | set[tuple[str, str]] = frozenset(),
 ) -> dict:
     """Shadow-render or apply the plan, and return the sweep's stdout payload.
 
@@ -1492,7 +1503,10 @@ def finish_sweep(
 
     `held` and `current_blocks` feed the unplanned-drive notices (#334). They
     are chosen, and their state recorded, only on the LIVE path, after the
-    shadow return: a dry run must not mark a notice sent that it never sent."""
+    shadow return: a dry run must not mark a notice sent that it never sent.
+
+    `rate_limited_pairs` (routes the router answered 429 this sweep, #435) hold back
+    notices for their drives still far off and name the real cause in the ones that go out."""
     if _shadow_mode():
         print(render_plan(plan), file=sys.stderr)
         for line in skipped:
@@ -1512,8 +1526,20 @@ def finish_sweep(
     for line in applied.errors:
         print(f"[drive-engine] error: {line}", file=sys.stderr)
 
-    unplanned = _unplanned_notices(held, current_blocks or [], now=now or datetime.now(UTC))
-    lines = [_unplanned_line(leg, display_zone) for leg in unplanned]
+    now = now or datetime.now(UTC)
+    # A 429 heals by itself: the next sweep retries, so only a drive that is
+    # close is worth a message. Other faults, and routes that failed otherwise,
+    # keep their notice.
+    soon = now + _RATE_LIMIT_NOTICE_WINDOW
+    held = tuple(
+        leg
+        for leg in held
+        if leg.route not in rate_limited_pairs or (leg.when is not None and leg.when <= soon)
+    )
+    unplanned = _unplanned_notices(held, current_blocks or [], now=now)
+    lines = [
+        _unplanned_line(leg, display_zone, leg.route in rate_limited_pairs) for leg in unplanned
+    ]
     return build_sweep_payload(applied, skipped, drive_or_fly_questions, lines)
 
 
@@ -2428,6 +2454,7 @@ def _run_sweep() -> dict:
             current_blocks=current_blocks,
             display_zone=operator_zone,
             now=now,
+            rate_limited_pairs=maps.rate_limited_pairs,
         )
     if active_ids is None and any(block.kind in _AIRPORT_KINDS for block in current_blocks):
         print(f"[drive-engine] {_INDEX_UNAVAILABLE}", file=sys.stderr)
@@ -2472,7 +2499,11 @@ _UNPLANNED_CHECK = {
 }
 
 
-def _unplanned_line(leg: HeldLeg, zone: str | None) -> str:
+# With the router rate-limited, a leg this far from its drive is not yet news.
+_RATE_LIMIT_NOTICE_WINDOW = timedelta(hours=3)
+
+
+def _unplanned_line(leg: HeldLeg, zone: str | None, rate_limited: bool = False) -> str:
     """One operator line for a drive the engine cannot plan: the drive, when,
     the reason after the leg's diagnostic tag, and what to do about it.
     An overlap notice (#391) is its own complete line."""
@@ -2489,6 +2520,12 @@ def _unplanned_line(leg: HeldLeg, zone: str | None) -> str:
         when = f" ({local.strftime('%a %b %d, %H:%M')})"
     reason = leg.reason.split(": ", 1)[1] if ": " in leg.reason else leg.reason
     check = _UNPLANNED_CHECK.get(leg.kind.split("_", 1)[0], "the trip's details")
+    if rate_limited:
+        return (
+            f"Couldn't plan {leg.summary}{when}: the routing service is rate-limited "
+            "or out of quota. The next sweep retries; add the drive to the calendar "
+            "yourself if it is urgent."
+        )
     return (
         f"Couldn't plan {leg.summary}{when}: {reason}. "
         f"Check {check}, or add the drive to the calendar yourself."
