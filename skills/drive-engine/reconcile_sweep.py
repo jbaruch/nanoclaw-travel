@@ -990,6 +990,7 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
         selected = {}
         resolved_selectors = {}
         unavailable_keys = set()
+        lookup_failed = set()
         for block in blocks if len(blocks) <= MAX_LEGS and busy_windows is not None else ():
             if block.end <= now or block.start > now + FORECAST_HORIZON:
                 unavailable_keys.add((block.identity, block.kind))
@@ -1005,6 +1006,7 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
                 resolved_selectors[selector] = vehicle
             else:
                 unavailable_keys.add((block.identity, block.kind))
+                lookup_failed.add((block.identity, block.kind))
 
         def distance(block):
             if block.route_key is not None:
@@ -1158,11 +1160,24 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
         for block in adjusted:
             if (block.identity, block.kind) in retained:
                 continue
-            vehicle = selected.get((block.identity, block.kind))
+            key = (block.identity, block.kind)
+            vehicle = selected.get(key)
             # Keep the adjuster's block object. Callers pin identity for an
             # unchanged leg; only the alias field is filled in.
             if vehicle and block.vehicle != vehicle:
                 object.__setattr__(block, "vehicle", vehicle)
+            elif vehicle is None and block.vehicle is None and key in lookup_failed:
+                # A transient lookup failure must not clear a published alias.
+                kept = next(
+                    (
+                        item.vehicle
+                        for item in current
+                        if (item.identity, item.kind) == key and item.vehicle
+                    ),
+                    None,
+                )
+                if kept:
+                    object.__setattr__(block, "vehicle", kept)
             stamped.append(block)
         return stamped, held
 

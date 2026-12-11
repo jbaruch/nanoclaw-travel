@@ -575,3 +575,63 @@ def test_source_clone_default_lookup_uses_declared_repo_root_without_path_overri
         declared / "skills/tessie-ops/scripts/tessie-read.py",
         declared / "skills/tessie-charge/scripts/tessie-charge.py",
     )
+
+
+def test_transient_vehicle_lookup_failure_keeps_published_alias(monkeypatch):
+    from block_codec import ParsedBlock
+    from reconcile import DesiredBlock
+    from reconcile_sweep import _ev_adjuster
+
+    class Provider:
+        def __init__(self, **_kwargs):
+            pass
+
+        def vehicle(self, selector):
+            return None
+
+        def estimate(self, *_args):
+            return None
+
+        def navigation(self):
+            return []
+
+        def unavailable(self):
+            pass
+
+    monkeypatch.setattr(owner, "TeslaPlanning", Provider)
+    block = DesiredBlock(
+        "practice",
+        "meeting_outbound",
+        "Drive",
+        NOW + timedelta(hours=4),
+        NOW + timedelta(hours=5),
+        "Home",
+        "Pool",
+        1800,
+        NOW + timedelta(hours=5),
+    )
+    preferences = {
+        "schema_version": 1,
+        "stop_minutes": 30,
+        "reserve_percent": 10,
+        "cold_allowance_percent": 0,
+        "highway_allowance_percent": 0,
+        "default_vehicle": "OwnerCar",
+        "event_vehicles": {},
+        "person_vehicles": {},
+        "event_drivers": {},
+        "destination_charges": [],
+    }
+    adjust = _ev_adjuster(
+        {"ev_planning": preferences}, lambda *_: None, {("Home", "Pool"): 20}, NOW
+    )
+    current = ParsedBlock(
+        generation="unified", identity="practice", kind="meeting_outbound", vehicle="Bradbury"
+    )
+    result, _held = adjust([block], [], [current])
+    assert [b.vehicle for b in result] == ["Bradbury"]
+    # The adjuster stamps the block in place, so use a fresh one.
+    from dataclasses import replace
+
+    result, _held = adjust([replace(block, vehicle=None)], [], [])
+    assert [b.vehicle for b in result] == [None]

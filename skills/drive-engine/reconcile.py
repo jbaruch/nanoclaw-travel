@@ -344,6 +344,7 @@ def _needs_update(current: ParsedBlock, desired: DesiredBlock) -> bool:
         or current.destination != desired.destination
         or current.gps_seam != desired.gps_seam
         or current.window_end != desired.window_end
+        or current.vehicle != (desired.vehicle or None)
     ):
         return True
     # A block displayed in a zone other than the operator's current one

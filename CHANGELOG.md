@@ -2,7 +2,7 @@
 
 ## 0.3.48 — 2026-12-11
 
-- Write the resolved Tessie vehicle alias on a drive block as `extendedProperties.shared.tessie_vehicle`, and clear that key on patch when the leg no longer resolves. Private `dengine_*` state is unchanged.
+- Write the resolved Tessie vehicle alias on a drive block as `extendedProperties.shared.tessie_vehicle`, and clear that key on patch when the leg no longer resolves. Private `dengine_*` state is unchanged. A changed or missing alias on an existing block now triggers a patch, and a transient vehicle lookup failure keeps the published alias.
 
 ## 0.3.45 — 2026-12-08
 
