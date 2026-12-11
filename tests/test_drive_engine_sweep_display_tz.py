@@ -2132,3 +2132,22 @@ def test_sweep_hands_a_failed_read_to_the_planner_as_unavailable(monkeypatch, tm
     reconcile_sweep._run_sweep()
     assert captured["prep_arrival"] == {}
     assert captured["prep_unavailable"] == frozenset({"qcontalk1"})
+
+
+def test_sweep_hands_the_rate_limited_routes_to_finish_sweep(monkeypatch, tmp_path):
+    _stub_live_clients(monkeypatch, lambda: None, tmp_path)
+    seen = {}
+
+    class LimitedMaps(reconcile_sweep._SweepMaps):
+        def __init__(self, maps):
+            super().__init__(maps)
+            self.rate_limited_pairs.add(("A", "B"))
+
+    monkeypatch.setattr(reconcile_sweep, "_SweepMaps", LimitedMaps)
+    monkeypatch.setattr(
+        reconcile_sweep,
+        "finish_sweep",
+        lambda *_args, **kwargs: seen.update(kwargs) or {"wake_agent": False, "data": {}},
+    )
+    reconcile_sweep._run_sweep()
+    assert seen["rate_limited_pairs"] == {("A", "B")}

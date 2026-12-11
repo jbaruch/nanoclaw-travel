@@ -1692,7 +1692,7 @@ def _rate_limited_after(raised):
     maps = reconcile_sweep._SweepMaps(Maps())
     with pytest.raises(Exception):  # noqa: B017
         maps.travel_time("A", "B")
-    return maps.rate_limited
+    return bool(maps.rate_limited_pairs)
 
 
 def test_sweep_maps_flags_a_raw_tomtom_429():

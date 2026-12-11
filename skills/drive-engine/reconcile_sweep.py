@@ -161,8 +161,8 @@ class _SweepMaps:
         self._estimates: dict[tuple[str, str], TravelTime] = {}
         self._failures: dict[tuple[str, str], tuple[str, str, bool]] = {}
         self._google_held = False
-        # TomTom answered 429 for some route this sweep (#435): transient.
-        self.rate_limited = False
+        # Routes TomTom answered 429 for this sweep (#435): transient.
+        self.rate_limited_pairs: set[tuple[str, str]] = set()
         self.quota_unknown_pairs: set[tuple[str, str]] = set()
 
     def _hold_google(self) -> None:
@@ -197,7 +197,7 @@ class _SweepMaps:
                 isinstance(err, urllib.error.HTTPError) and err.code == 429
                 for err in (exc, exc.__cause__)
             ):
-                self.rate_limited = True
+                self.rate_limited_pairs.add(key)
             if self._google_held:
                 # TomTom alone cannot prove no route while Google is withheld.
                 self.quota_unknown_pairs.add(key)
@@ -1477,7 +1477,7 @@ def finish_sweep(
     current_blocks: list[ParsedBlock] | None = None,
     display_zone: str | None = None,
     now: datetime | None = None,
-    rate_limited: bool = False,
+    rate_limited_pairs: frozenset[tuple[str, str]] | set[tuple[str, str]] = frozenset(),
 ) -> dict:
     """Shadow-render or apply the plan, and return the sweep's stdout payload.
 
@@ -1505,8 +1505,8 @@ def finish_sweep(
     are chosen, and their state recorded, only on the LIVE path, after the
     shadow return: a dry run must not mark a notice sent that it never sent.
 
-    `rate_limited` (the router answered 429 this sweep, #435) holds back notices
-    for drives still far off and names the real cause in the ones that go out."""
+    `rate_limited_pairs` (routes the router answered 429 this sweep, #435) hold back
+    notices for their drives still far off and name the real cause in the ones that go out."""
     if _shadow_mode():
         print(render_plan(plan), file=sys.stderr)
         for line in skipped:
@@ -1527,20 +1527,18 @@ def finish_sweep(
         print(f"[drive-engine] error: {line}", file=sys.stderr)
 
     now = now or datetime.now(UTC)
-    if rate_limited:
-        # A 429 heals by itself: the next sweep retries, so only a drive that
-        # is close is worth a message.
-        # Only a leg whose route failed is affected; other faults keep their notice.
-        soon = now + _RATE_LIMIT_NOTICE_WINDOW
-        held = tuple(
-            leg
-            for leg in held
-            if "route failed" not in leg.reason or (leg.when is not None and leg.when <= soon)
-        )
+    # A 429 heals by itself: the next sweep retries, so only a drive that is
+    # close is worth a message. Other faults, and routes that failed otherwise,
+    # keep their notice.
+    soon = now + _RATE_LIMIT_NOTICE_WINDOW
+    held = tuple(
+        leg
+        for leg in held
+        if leg.route not in rate_limited_pairs or (leg.when is not None and leg.when <= soon)
+    )
     unplanned = _unplanned_notices(held, current_blocks or [], now=now)
     lines = [
-        _unplanned_line(leg, display_zone, rate_limited and "route failed" in leg.reason)
-        for leg in unplanned
+        _unplanned_line(leg, display_zone, leg.route in rate_limited_pairs) for leg in unplanned
     ]
     return build_sweep_payload(applied, skipped, drive_or_fly_questions, lines)
 
@@ -2456,7 +2454,7 @@ def _run_sweep() -> dict:
             current_blocks=current_blocks,
             display_zone=operator_zone,
             now=now,
-            rate_limited=maps.rate_limited,
+            rate_limited_pairs=maps.rate_limited_pairs,
         )
     if active_ids is None and any(block.kind in _AIRPORT_KINDS for block in current_blocks):
         print(f"[drive-engine] {_INDEX_UNAVAILABLE}", file=sys.stderr)
