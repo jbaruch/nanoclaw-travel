@@ -165,6 +165,7 @@ class _Stay:
     day_use: bool = False
     first_night: datetime | None = None
     zone_unresolved: bool = False
+    booking_uid: str = ""
 
 
 @dataclass(frozen=True)
@@ -387,7 +388,7 @@ def _stays(schedule: list[dict], trips: list[_Trip]) -> list[_Stay]:
     has dropped); outside any trip, `_OPEN_STAY` from the known end. A stay with
     no address still marks where the operator sleeps, with no address to drive
     to."""
-    events: list[tuple[datetime, str, str, str | None, tuple, datetime | None]] = []
+    events: list[tuple[datetime, str, str, str | None, tuple, datetime | None, str]] = []
     stays: list[_Stay] = []
     for record in schedule:
         if not isinstance(record, dict) or record.get("type") != "Lodging":
@@ -395,6 +396,7 @@ def _stays(schedule: list[dict], trips: list[_Trip]) -> list[_Stay]:
         location = record.get("location")
         address = location.strip() if isinstance(location, str) and location.strip() else None
         local = _local_clock(record)
+        uid = str(record.get("uid") or "")
         when, role = parse_time(record.get("start")), lodging_role(record.get("summary"))
         if role is None:
             # No check-in / check-out prefix: one record spanning the whole stay,
@@ -403,21 +405,36 @@ def _stays(schedule: list[dict], trips: list[_Trip]) -> list[_Stay]:
             name = str(record.get("summary") or "lodging")
             if start is not None and end is not None and end > start:
                 stays.append(
-                    _Stay(start=start, end=end, address=address, name=name, start_local=local)
+                    _Stay(
+                        start=start,
+                        end=end,
+                        address=address,
+                        name=name,
+                        start_local=local,
+                        booking_uid=uid,
+                    )
                 )
             elif when is not None:
                 events.append(
-                    (when, CHECK_IN, name, address, _pair_key(record, when, trips, name), local)
+                    (
+                        when,
+                        CHECK_IN,
+                        name,
+                        address,
+                        _pair_key(record, when, trips, name),
+                        local,
+                        uid,
+                    )
                 )
             continue
         name = hotel_name(record.get("summary"))
         if when is None or name is None:
             continue
-        events.append((when, role, name, address, _pair_key(record, when, trips, name), local))
+        events.append((when, role, name, address, _pair_key(record, when, trips, name), local, uid))
     events.sort(key=lambda event: event[0])
 
     used: set[int] = set()
-    for index, (when, role, name, address, key, local) in enumerate(events):
+    for index, (when, role, name, address, key, local, uid) in enumerate(events):
         if role != CHECK_IN or index in used:
             continue
         out_index = next(
@@ -450,9 +467,10 @@ def _stays(schedule: list[dict], trips: list[_Trip]) -> list[_Stay]:
                     name=name,
                     open_end=open_end,
                     start_local=local,
+                    booking_uid=uid,
                 )
             )
-    for index, (when, role, name, address, _key, _) in enumerate(events):
+    for index, (when, role, name, address, _key, _, uid) in enumerate(events):
         if role != CHECK_OUT or index in used:
             continue
         trip = _trip_on(trips, when.date())
@@ -462,7 +480,16 @@ def _stays(schedule: list[dict], trips: list[_Trip]) -> list[_Stay]:
             else when - _OPEN_STAY
         )
         if start < when:
-            stays.append(_Stay(start=start, end=when, address=address, name=name, open_start=True))
+            stays.append(
+                _Stay(
+                    start=start,
+                    end=when,
+                    address=address,
+                    name=name,
+                    open_start=True,
+                    booking_uid=uid,
+                )
+            )
     return stays
 
 
@@ -935,7 +962,8 @@ def _segments(
 ) -> tuple[Ground | Transit, ...]:
     periods = _ground_periods(flights)
     assigned: list[list[_Stay]] = [[] for _ in periods]
-    for stay in stays:
+    # Keep booked check-in order even when several occupancy starts clamp to arrival.
+    for stay in sorted(stays, key=lambda s: (s.start, s.booking_uid, s.name, s.address or "")):
         # The first ground ending after check-in owns it, including airborne check-ins.
         owner = next(i for i, p in enumerate(periods) if p.end is None or stay.start < p.end)
         period = periods[owner]
@@ -974,7 +1002,6 @@ def _segments(
             kind = HOME
         else:
             kind = STAY if rooms else PASS_THROUGH
-        rooms.sort(key=lambda stay: (stay.start, stay.end, stay.name, stay.address or ""))
         # Consecutive flights may have no intervening ground.
         while flight_index < len(flights) and (
             period.end is None or flights[flight_index].departs < period.end
@@ -1034,8 +1061,8 @@ class Timeline:
                 return Place(VENUE, item.address, item.identity)
         if not segment.stays:
             return Place(HOME, self._home) if segment.kind == HOME else Place(HUB, segment.hub)
-        active = (s for s in segment.stays if s.start <= at < s.end)
-        room = max(active, key=lambda s: (s.day_use, s.start), default=None)
+        active = (s for s in reversed(segment.stays) if s.start <= at < s.end)
+        room = max(active, key=lambda s: s.day_use, default=None)
         if room:
             return Place(
                 STAY, room.address, lodging_state="occupied", zone_unresolved=room.zone_unresolved
@@ -1047,7 +1074,7 @@ class Timeline:
                 lodging_state="upcoming",
                 zone_unresolved=segment.stays[0].zone_unresolved,
             )
-        left = max((stay for stay in segment.stays if stay.end <= at), key=lambda s: s.end)
+        left = next(stay for stay in reversed(segment.stays) if stay.start <= at)
         if windows:
             latest = max(windows, key=lambda item: item.end)
             if left.end <= latest.end and any(

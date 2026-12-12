@@ -2,7 +2,7 @@
 
 ## 0.3.49 — 2026-12-12
 
-- Add the flight-bounded travel timeline for #446. It resolves lodging availability, day rooms and conference attendance, and uses the local 02:00 boundary when assigning overnight stays. Drive Engine migration follows separately.
+- Add the flight-bounded travel timeline for #446. It resolves lodging availability, day rooms and conference attendance. UTC check-in determines stay assignment and ordering, and local 02:00 is diagnostic metadata only. Drive Engine migration follows separately.
 
 ## 0.3.48 — 2026-12-11
 

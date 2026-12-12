@@ -326,6 +326,38 @@ def test_generated_segment_invariants():
                     assert timeline.at(instant) == Place(IN_TRANSIT, None)
 
 
+@pytest.mark.parametrize(
+    "second_start, probe, expected",
+    [
+        pytest.param(10, 9, Place(STAY, "A", lodging_state="upcoming"), id="upcoming-tie"),
+        pytest.param(15, 45, Place(STAY, "B", lodging_state="released"), id="released"),
+    ],
+)
+def test_overlapping_overnight_checkout_does_not_change_anchor(second_start, probe, expected):
+    for checkout in (30, 36):
+        rooms = [
+            dict(room(10, checkout, "A"), uid="booking-a"),
+            dict(room(second_start, 35, "B"), uid="booking-b"),
+        ]
+        for order in permutations(rooms):
+            assert build(order, [flight(5, 8)]).at(t(probe)) == expected
+
+
+def test_overlapping_overnight_precedence_uses_booked_check_in_and_uid():
+    # Arrival clamps both occupancy starts to the same instant.
+    a = dict(room(9, 40, "A"), uid="booking-z")
+    b = dict(room(10, 41, "B"), uid="booking-a")
+    for order in permutations([a, b]):
+        assert build(order, [flight(5, 12)]).at(t(12)).address == "B"
+
+    a = dict(room(10, 40, "A"), uid="booking-z")
+    for order in permutations([a, b]):
+        timeline = build(order, [flight(5, 8)])
+        assert timeline.at(t(9)).address == "B"
+        assert timeline.at(t(10)).address == "A"
+        assert timeline.at(t(45)).address == "A"
+
+
 def test_generated_stamp_locality():
     """I5. Move each stamp independently within its segment, including both extremes."""
     rng = random.Random(242)
@@ -336,11 +368,12 @@ def test_generated_stamp_locality():
         return build([room(a, b), room(c, d, "Second")], flights)
 
     for _ in range(20):
+        # Preserve check-in order and the overnight class while allowing overlap.
         stamps = [
             24 + rng.randrange(6),
-            42 + rng.randrange(26),
-            96 + rng.randrange(6),
-            114 + rng.randrange(30),
+            61 + rng.randrange(30),
+            48 + rng.randrange(6),
+            85 + rng.randrange(30),
         ]
 
         baseline = itinerary(stamps)
