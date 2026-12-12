@@ -76,11 +76,13 @@ from host_send import REPLY_TIMEOUT_SECONDS, SendError, send_message  # noqa: E4
 from itinerary import CANCELLED, DIVERTED, Transport, parse_time  # noqa: E402
 from maps_client import MapsClient, MapsError, MapsProvider, TravelTime  # noqa: E402
 from maps_quota import (  # noqa: E402
+    MAPS_QUOTA_HOLD,
     QUOTA_SCHEMA_VERSION,
     MapsQuotaStore,
     QuotaError,
     QuotaHint,
     QuotaRow,
+    next_pacific_midnight,
 )
 from notices import compose  # noqa: E402
 from notification_delivery import PHASE_BY_REASON, DeliveryStore, notification_store  # noqa: E402
@@ -146,7 +148,6 @@ _TIME_TO_LEAVE_QUERY_WINDOW_HOURS = 6
 # the last projected leave-by. This is admission metadata, never a drive estimate
 # to use for a notice.
 _EARLY_MAPS_RECHECK = timedelta(minutes=30)
-_MAPS_QUOTA_HOLD = timedelta(minutes=30)
 _LEAVE_BY_REFRESH_LEAD = timedelta(minutes=30)
 
 # Per-call timeout for the byAir HTTP client inside `_run_cycle`. The outer
@@ -1138,7 +1139,12 @@ def _maybe_maps_client() -> MapsClient | None:
     """
     if not os.environ.get("GOOGLE_MAPS_API_KEY"):
         return None
-    return MapsClient.from_env(timeout=_MAPS_HTTP_CALL_TIMEOUT_SECONDS)
+    # The precheck reserves four routing requests, including the original geocodes.
+    return MapsClient.from_env(
+        timeout=_MAPS_HTTP_CALL_TIMEOUT_SECONDS,
+        caller="flight-assist",
+        retry_street_address=False,
+    )
 
 
 def _process_flight(
@@ -1630,16 +1636,15 @@ def _query_maps_with_quota(
     providers = getattr(maps, "routing_providers", ())
     if not isinstance(providers, tuple):
         providers = ()
-    prior = quota.get(flight_id)
+    prior = quota.get(flight_id, now_utc=now_utc)
     if prior and prior["signature"] != signature:
         prior = None
     deadlines: dict[MapsProvider, str] = {}
     if prior:
-        # Apply the current poll's cap to new refusals, not recorded deadlines.
         deadlines = {
             provider: deadline
             for provider, deadline in prior["deadlines"].items()
-            if provider in providers and now_utc < datetime.fromisoformat(deadline)
+            if provider in providers
         }
     hint: QuotaHint | None = prior.get("hint") if prior else None
     only: MapsProvider | None = None
@@ -1685,12 +1690,16 @@ def _query_maps_with_quota(
 
     if result is not None and only is not None:
         deadlines.pop(only, None)
-    new_deadline = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
-    if new_deadline > now_utc:
-        for provider in limited:
-            previous = deadlines.get(provider)
-            if previous is None or new_deadline > datetime.fromisoformat(previous):
-                deadlines[provider] = new_deadline.astimezone(UTC).isoformat()
+    cooldown_end = min(now_utc + MAPS_QUOTA_HOLD, latest_leave_by)
+    for provider in limited:
+        new_deadline = cooldown_end
+        if provider == "google":
+            new_deadline = min(new_deadline, next_pacific_midnight(now_utc))
+        previous = deadlines.get(provider)
+        if new_deadline > now_utc and (
+            previous is None or new_deadline > datetime.fromisoformat(previous)
+        ):
+            deadlines[provider] = new_deadline.astimezone(UTC).isoformat()
     if probe and result is None and only is not None:
         hint = {"kind": "failed_probe", "provider": only}
     elif len(deadlines) == 2 and len(limited) == 1:

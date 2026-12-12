@@ -63,18 +63,19 @@ Migration:
 
 ### `route-cache.json`
 
-Cross-sweep cache of drive durations keyed by directed `(origin, destination)`. Owned by `route_cache.py`. Introduced in #437: re-asking Google for every pair on every 30-minute sweep exhausted the daily Distance Matrix quota within about 90 minutes of its reset.
+Cross-sweep cache of drive durations keyed by directed `(origin, destination, anchor)`. Owned by `route_cache.py`. Introduced in #437 to reduce Google Distance Matrix requests across sweeps.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 4,
   "routes": [
-    {"origin": "12 Example St", "destination": "BNA", "seconds": 1800, "km": 25.0, "fetched_at": "2026-12-08T12:00:00+00:00"}
+    {"schema_version": 4, "origin": "12 Example St", "destination": "BNA", "seconds": 1800, "km": 25.0, "fetched_at": "2026-12-08T12:00:00+00:00", "anchor": "start:2026-12-08T13:30:00+00:00", "live": true}
   ]
 }
 ```
 
-- A route younger than `ROUTE_TTL` (24 h) is reused unless the drive starts within `LIVE_ROUTE_HORIZON` (2 h, the Calendar admission horizon), which is routed live once per sweep. Callers pass either the drive's start (`starts=`) or the time it must arrive (`arrives=`). A start is near-term when it lies between now and the horizon; an arrival is near-term while it is still ahead and its estimated start (arrival minus the cached duration) is within the horizon. A failed near-term refresh fails closed: the leg holds as on any route failure rather than reusing stale timing. Every leg that builds a Calendar drive block passes its time; only callers that do not know when a drive happens (trip classification, lodging membership, EV distance lookups) take the cached answer. An entry dated in the future is not fresh.
+- An anchor is a UTC timestamp prefixed with `start:` or `arrival:`, or an empty string for an untimed lookup. Reuse requires the same key and an age under `ROUTE_TTL` (24 h). Within `LIVE_ROUTE_HORIZON` (2 h, the Calendar admission horizon), reuse requires a live estimate for that anchor younger than two hours. A start is near-term when it lies between now and the horizon. An arrival is near-term while it is still ahead and its estimated start (arrival minus the cached duration) is within the horizon. A failed near-term refresh holds the leg. An entry dated in the future is not fresh.
+- Schemas 1 through 3 retain their pair estimate for untimed lookups. Scheduled lookups fetch their own estimates because older records shared a single estimate across anchors. The next cache write uses schema 4.
 - Only successful provider answers are stored, so a quota refusal or failure is retried by the next sweep. Entries past the TTL are dropped on write.
 - **Hint, not authority**: a missing, unreadable or other-versioned file reads as empty and the sweep routes live; malformed entries are dropped. A write failure is reported on stderr and the sweep continues.
 

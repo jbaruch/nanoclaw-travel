@@ -48,6 +48,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -55,6 +57,9 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
+
+from maps_daily import MapsDaily, pacific_day
+from state import state_dir
 
 _GOOGLE_ENDPOINT = "https://maps.googleapis.com/maps/api/distancematrix/json"
 # A `"lat,lon"` place, routed without geocoding.
@@ -68,6 +73,8 @@ _TOMTOM_ROUTE_ENDPOINT = "https://api.tomtom.com/routing/1/calculateRoute"
 _NO_ROUTE_STATUSES = frozenset(
     {"NOT_FOUND", "ZERO_RESULTS", "TOMTOM_GEOCODE_ZERO_RESULTS", "TOMTOM_ZERO_RESULTS"}
 )
+_DAILY_REFUSALS = frozenset({"OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"})
+_STREET_AFTER_VENUE = re.compile(r".+?,\s*(\d+[A-Za-z]?(?:[-/]\d+)?\s+\S.*)")
 MapsProvider = Literal["google", "tomtom"]
 
 # TomTom answers 429 when a sweep fires its routes back to back (#435): space
@@ -96,7 +103,9 @@ def _report_quota(
     on_google_quota: Callable[[], None] | None = None,
 ) -> None:
     if (isinstance(error, urllib.error.HTTPError) and error.code == 429) or (
-        provider == "google" and isinstance(error, MapsError) and error.status == "OVER_QUERY_LIMIT"
+        provider == "google"
+        and isinstance(error, MapsError)
+        and error.status in _DAILY_REFUSALS | {"GOOGLE_DAILY_HOLD"}
     ):
         if report is not None:
             report(provider)
@@ -154,12 +163,12 @@ class TomTomClient:
     """TomTom geocode + routing backup.
 
     TomTom routing takes coordinates, not free-form strings, so a single
-    `travel_time()` is three HTTP calls: geocode the origin, geocode the
-    destination, then route between the two coordinate pairs with
-    `traffic=true`. Each call is billable against the TomTom free tier.
+    `travel_time()` geocodes each endpoint as needed, then routes between
+    the coordinates with `traffic=true`. An unmatched venue-prefixed address
+    can add one geocode per endpoint.
     """
 
-    def __init__(self, api_key: str, *, timeout: float = 10.0):
+    def __init__(self, api_key: str, *, timeout: float = 10.0, retry_street_address: bool = True):
         if not api_key:
             raise ValueError(
                 "TomTomClient: api_key is empty — set TOMTOM_API_KEY in the env "
@@ -168,6 +177,7 @@ class TomTomClient:
         self._api_key = api_key
         self._timeout = timeout
         self._last_call = 0.0
+        self._retry_street_address = retry_street_address
 
     def _get(self, url: str) -> dict:
         """Paced GET; a 429 is retried with backoff, then re-raised."""
@@ -186,7 +196,13 @@ class TomTomClient:
                 time.sleep(backoff)
 
     @classmethod
-    def from_env(cls, *, env_var: str = "TOMTOM_API_KEY", timeout: float = 10.0) -> TomTomClient:
+    def from_env(
+        cls,
+        *,
+        env_var: str = "TOMTOM_API_KEY",
+        timeout: float = 10.0,
+        retry_street_address: bool = True,
+    ) -> TomTomClient:
         """Construct from the TOMTOM_API_KEY env var."""
         api_key = os.environ.get(env_var, "")
         if not api_key:
@@ -194,7 +210,7 @@ class TomTomClient:
                 f"TomTomClient.from_env: ${env_var} is unset — create a free key at "
                 f"https://developer.tomtom.com/ and add it to OneCLI vault"
             )
-        return cls(api_key, timeout=timeout)
+        return cls(api_key, timeout=timeout, retry_street_address=retry_street_address)
 
     def travel_time(self, origin: str, destination: str) -> TravelTime:
         """Geocode both endpoints, then route between them with live traffic.
@@ -218,7 +234,17 @@ class TomTomClient:
             lat, lon = float(point.group(1)), float(point.group(2))
             if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
                 return lat, lon, place.strip()
-        return self._geocode(place)
+        try:
+            return self._geocode(place)
+        except MapsError as error:
+            address = _STREET_AFTER_VENUE.fullmatch(place.strip())
+            if (
+                not self._retry_street_address
+                or error.status != "TOMTOM_GEOCODE_ZERO_RESULTS"
+                or address is None
+            ):
+                raise
+            return self._geocode(address[1])
 
     def _geocode(self, query: str) -> tuple[float, float, str]:
         encoded = urllib.parse.quote(query, safe="")
@@ -304,8 +330,8 @@ class TomTomClient:
 class MapsClient:
     """Google Distance Matrix primary with an optional TomTom backup.
 
-    Each `travel_time()` call is one billable Google Distance Matrix
-    request (and, only on Google failure, up to three TomTom requests).
+    An admitted `travel_time()` call attempts one Google Distance Matrix
+    request. TomTom is used as a backup when Google fails or is held.
     Cache aggressively at the caller level — for the time-to-leave
     capability, one or two queries per flight per day is the target.
     """
@@ -316,6 +342,7 @@ class MapsClient:
         *,
         timeout: float = 10.0,
         tomtom: TomTomClient | None = None,
+        caller: str | None = None,
     ):
         if not api_key:
             raise ValueError(
@@ -327,6 +354,10 @@ class MapsClient:
         self._timeout = timeout
         self._tomtom = tomtom
         self.distance_matrix_attempts = 0
+        self._caller = caller
+        self._daily = MapsDaily(state_dir() / "maps-daily.sqlite3") if caller is not None else None
+        self._held_day: str | None = None
+        self._state_error_logged = False
 
     @classmethod
     def from_env(
@@ -334,6 +365,8 @@ class MapsClient:
         *,
         env_var: str = "GOOGLE_MAPS_API_KEY",
         tomtom_env_var: str = "TOMTOM_API_KEY",
+        caller: str = "other",
+        retry_street_address: bool = True,
         timeout: float = 10.0,
     ) -> MapsClient:
         """Construct from GOOGLE_MAPS_API_KEY, wiring the TomTom backup.
@@ -351,8 +384,12 @@ class MapsClient:
             )
         tomtom = None
         if os.environ.get(tomtom_env_var):
-            tomtom = TomTomClient.from_env(env_var=tomtom_env_var, timeout=timeout)
-        return cls(api_key, timeout=timeout, tomtom=tomtom)
+            tomtom = TomTomClient.from_env(
+                env_var=tomtom_env_var,
+                timeout=timeout,
+                retry_street_address=retry_street_address,
+            )
+        return cls(api_key, timeout=timeout, tomtom=tomtom, caller=caller)
 
     @property
     def routing_providers(self) -> tuple[MapsProvider, ...]:
@@ -430,11 +467,56 @@ class MapsClient:
         Uses `departure_time=now` + `traffic_model=best_guess` so the
         response includes a current-traffic estimate.
         """
+        day = pacific_day()
+        if self._held_day == day:
+            raise MapsError("GOOGLE_DAILY_HOLD", "Google Matrix held until midnight Pacific")
+        if self._daily is not None and self._caller is not None:
+            try:
+                elements = (origin.count("|") + 1) * (destination.count("|") + 1)
+                if not self._daily.admit(day, self._caller, elements):
+                    self._held_day = day
+                    raise MapsError(
+                        "GOOGLE_DAILY_HOLD", "Google Matrix held until midnight Pacific"
+                    )
+            except (OSError, sqlite3.Error) as error:
+                self._log_daily_error(error)
+                raise MapsError(
+                    "GOOGLE_DAILY_HOLD", "Google Matrix admission state unavailable"
+                ) from error
+
         url = self._build_url(origin, destination)
-        # Count dispatches, including failures, before any TomTom fallback.
         self.distance_matrix_attempts += 1
-        payload = _get_json(url, self._timeout)
-        return self._parse(payload)
+        try:
+            return self._parse(_get_json(url, self._timeout))
+        except MapsError as error:
+            if self._daily is not None and error.status in _DAILY_REFUSALS:
+                self._held_day = day
+                try:
+                    if self._daily.hold(day):
+                        print(
+                            f"Google Matrix quota held until midnight Pacific "
+                            f"({day}); attempted elements by caller: {self._daily.counts(day)}",
+                            file=sys.stderr,
+                        )
+                except (OSError, sqlite3.Error) as state_error:
+                    self._log_daily_error(state_error)
+            raise
+
+    def _log_daily_error(self, error: OSError | sqlite3.Error) -> None:
+        if not self._state_error_logged:
+            print(f"Google Matrix daily state unavailable: {error}", file=sys.stderr)
+            self._state_error_logged = True
+
+    def distance_matrix_diagnostics(self) -> dict | None:
+        """Return the current Pacific date and attempted elements by caller."""
+        if self._daily is None:
+            return None
+        day = pacific_day()
+        try:
+            return {"pacific_day": day, "elements_by_caller": self._daily.counts(day)}
+        except (OSError, sqlite3.Error) as error:
+            self._log_daily_error(error)
+            return None
 
     def _build_url(self, origin: str, destination: str) -> str:
         query = urllib.parse.urlencode(

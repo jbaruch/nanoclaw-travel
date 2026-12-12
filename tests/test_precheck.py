@@ -30,6 +30,7 @@ import precheck  # noqa: E402
 
 # Insert the shipped bundle path before importing its delivery module.
 from maps_client import MapsClient, TomTomClient, TravelTime  # noqa: E402
+from maps_daily import MapsDaily  # noqa: E402
 from notification_delivery import DeliveryBusy, notification_store  # noqa: E402
 from operator_tz import OperatorTz  # noqa: E402
 from state import (  # noqa: E402
@@ -385,7 +386,11 @@ def test_run_cycle_passes_bounded_per_call_timeout_to_maps_client(state_root: Pa
     monkeypatch.setenv("GOOGLE_MAPS_API_KEY", "synthetic-key")
     with patch("precheck.MapsClient.from_env") as mock_maps_from_env:
         precheck._run_cycle(now_utc=datetime(2026, 5, 18, 16, 0, 0, tzinfo=UTC))
-    mock_maps_from_env.assert_called_once_with(timeout=precheck._MAPS_HTTP_CALL_TIMEOUT_SECONDS)
+    mock_maps_from_env.assert_called_once_with(
+        timeout=precheck._MAPS_HTTP_CALL_TIMEOUT_SECONDS,
+        caller="flight-assist",
+        retry_street_address=False,
+    )
     assert precheck._MAPS_HTTP_CALL_TIMEOUT_SECONDS == 2.0
     assert precheck._MAPS_CALL_TIMEOUT_SECONDS == 8.0
 
@@ -3111,7 +3116,8 @@ def test_failed_live_airport_lookup_does_not_turn_prior_coords_into_away_proof(
     assert not any(e["event"]["reason"] == "time_to_leave" for e in events)
 
 
-def test_precheck_real_maps_fallback_fits_the_reserved_aggregate_budget(monkeypatch):
+def test_precheck_real_maps_fallback_fits_the_reserved_aggregate_budget(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLIGHT_ASSIST_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("GOOGLE_MAPS_API_KEY", "synthetic-key")
     monkeypatch.setenv("TOMTOM_API_KEY", "synthetic-key")
     elapsed = {"t": 0.0}
@@ -3511,7 +3517,11 @@ def test_failed_early_refresh_retries_on_the_next_flight_poll(state_root: Path, 
 @pytest.mark.parametrize(
     ("raw", "mode", "diagnostic"),
     [
-        ('{"schema_version":2,"flights":{}}', 0o600, "Restore a readable schema-1 quota file"),
+        (
+            '{"schema_version":3,"flights":{}}',
+            0o600,
+            "Restore a readable schema-1 or schema-2 quota file",
+        ),
         ('{"schema_version":1,"flights":{}}', 0o666, "Expected quota file mode 0600"),
         (
             json.dumps(
@@ -3616,7 +3626,7 @@ def test_google_quota_survives_tomtom_success_and_next_cycle(state_root, monkeyp
         precheck._run_cycle(now_utc=first)
         quota_file = state_root / "maps-quota.json"
         data = json.loads(quota_file.read_bytes())
-        assert data["flights"]["12345"]["schema_version"] == 1
+        assert data["flights"]["12345"]["schema_version"] == 2
         assert data["flights"]["12345"]["deadlines"] == {
             "google": (first + timedelta(minutes=30)).isoformat()
         }
@@ -3803,3 +3813,62 @@ def test_both_cooling_probes_once_per_poll_and_timeout_does_not_extend(state_roo
         precheck._run_cycle(now_utc=first + timedelta(minutes=4))
         assert (google.call_count, tomtom.call_count) == (2, 2)
         assert row()["deadlines"] == {"google": expiry}
+
+
+@pytest.mark.parametrize(
+    ("day", "reset_hour"),
+    [("2026-05-18", 7), ("2026-12-08", 8)],
+)
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
+def test_persisted_google_daily_hold_expires_at_pacific_midnight(
+    state_root, monkeypatch, day, reset_hour, legacy
+):
+    import maps_client
+
+    reset = datetime.fromisoformat(day).replace(tzinfo=UTC, hour=reset_hour) + timedelta(days=1)
+    clock = MagicMock(return_value=day)
+    monkeypatch.setattr(maps_client, "pacific_day", clock)
+    daily_dir = state_root / "shared"
+    monkeypatch.setattr(maps_client, "state_dir", lambda: daily_dir)
+    assert MapsDaily(daily_dir / "maps-daily.sqlite3").hold(day)
+
+    google = TravelTime(600, 600, 1.0, 10000, "home", "airport", "google")
+    fetch = MagicMock()
+    monkeypatch.setattr(maps_client, "_get_json", fetch)
+    monkeypatch.setattr(MapsClient, "_parse", MagicMock(return_value=google))
+    backup = TomTomClient("fixture")
+    tomtom = TravelTime(900, 900, 1.0, 10000, "home", "airport", "tomtom")
+    monkeypatch.setattr(backup, "travel_time", MagicMock(return_value=tomtom))
+
+    def query(now):
+        return precheck._query_maps_with_quota(
+            MapsClient("fixture", tomtom=backup, caller="flight-assist"),
+            precheck.MapsQuotaStore.load(),
+            12345,
+            "a" * 64,
+            "home",
+            "airport",
+            now,
+            reset + timedelta(hours=1),
+        )
+
+    path = state_root / "maps-quota.json"
+    assert query(reset - timedelta(minutes=5)) is tomtom
+    assert json.loads(path.read_bytes())["flights"]["12345"]["deadlines"] == {
+        "google": reset.isoformat()
+    }
+    fetch.assert_not_called()
+
+    if legacy:
+        # A pre-fix poll at 23:55 persisted a full 30-minute cooldown.
+        data = json.loads(path.read_bytes())
+        data["schema_version"] = 1
+        row = data["flights"]["12345"]
+        row["schema_version"] = 1
+        row["deadlines"]["google"] = (reset + timedelta(minutes=25)).isoformat()
+        path.write_text(json.dumps(data))
+
+    clock.return_value = (datetime.fromisoformat(day) + timedelta(days=1)).date().isoformat()
+    assert query(reset + timedelta(minutes=5)) is google
+    fetch.assert_called_once()
+    assert json.loads(path.read_bytes())["flights"] == {}
