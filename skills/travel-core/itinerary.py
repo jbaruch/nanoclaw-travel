@@ -50,6 +50,8 @@ import sys
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _BUNDLE_DIR = Path(__file__).resolve().parent
 if str(_BUNDLE_DIR) not in sys.path:
@@ -154,7 +156,8 @@ class _Stay:
     # False for a piece of a stay that resumes in a later period (a side trip
     # away from a kept hotel): its end is a departure, not a check-out.
     checked_out: bool = True
-    start_local: str | None = None
+    start_local: datetime | None = None
+    day_use: bool = False
 
 
 @dataclass(frozen=True)
@@ -349,6 +352,21 @@ def _trip_on(trips: list[_Trip], day: date) -> _Trip | None:
     return max(covering, key=lambda trip: trip.start) if covering else None
 
 
+def _local_clock(record: dict) -> datetime | None:
+    clock = record.get("start_local")
+    if not isinstance(clock, str):
+        return None
+    try:
+        local = datetime.fromisoformat(clock)
+        zone = record.get("timezone") or record.get("time_zone")
+        if isinstance(zone, str):
+            tz = ZoneInfo(zone)
+            return local.astimezone(tz) if local.tzinfo else local.replace(tzinfo=tz)
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+    return local if local.tzinfo else None
+
+
 def _stays(schedule: list[dict], trips: list[_Trip]) -> list[_Stay]:
     """Lodging stays: each check-in paired with the next check-out of the same
     hotel on the same trip (its TripIt trip URL, else the trip wrapper the
@@ -359,15 +377,14 @@ def _stays(schedule: list[dict], trips: list[_Trip]) -> list[_Stay]:
     has dropped); outside any trip, `_OPEN_STAY` from the known end. A stay with
     no address still marks where the operator sleeps, with no address to drive
     to."""
-    events: list[tuple[datetime, str, str, str | None, tuple, str | None]] = []
+    events: list[tuple[datetime, str, str, str | None, tuple, datetime | None]] = []
     stays: list[_Stay] = []
     for record in schedule:
         if not isinstance(record, dict) or record.get("type") != "Lodging":
             continue
         location = record.get("location")
         address = location.strip() if isinstance(location, str) and location.strip() else None
-        local = record.get("start_local")
-        local = local if isinstance(local, str) else None
+        local = _local_clock(record)
         when, role = parse_time(record.get("start")), lodging_role(record.get("summary"))
         if role is None:
             # No check-in / check-out prefix: one record spanning the whole stay,
@@ -869,6 +886,8 @@ PASS_THROUGH = "pass_through"
 class Place:
     kind: str
     address: str | None
+    attendance_identity: str | None = None
+    lodging_state: Literal["released", "occupied", "upcoming"] | None = None
 
 
 @dataclass(frozen=True)
@@ -889,15 +908,9 @@ class Ground:
     stays: tuple[_Stay, ...]
 
 
-def _first_night(stay: _Stay) -> datetime | None:
-    """First 02:00 strictly after check-in, using the hotel's printed offset."""
-    if not stay.start_local:
-        return None
-    try:
-        local = datetime.fromisoformat(stay.start_local)
-    except ValueError:
-        return None  # Unreadable clocks use the same overlap fallback as absent ones.
-    if local.tzinfo is None:
+def _first_night(local: datetime | None) -> datetime | None:
+    """Advance in local wall time so ZoneInfo applies the offset at 02:00."""
+    if local is None:
         return None
     night = local.replace(hour=2, minute=0, second=0, microsecond=0)
     if night <= local:
@@ -906,13 +919,32 @@ def _first_night(stay: _Stay) -> datetime | None:
 
 
 def _segments(
-    flights: list[Transport], stays: list[_Stay], home_airports: frozenset[str]
+    flights: list[Transport],
+    stays: list[_Stay],
+    home_airports: frozenset[str],
+    hub_zones: dict[str, ZoneInfo] | None,
 ) -> tuple[Ground | Transit, ...]:
     periods = _ground_periods(flights)
     assigned: list[list[_Stay]] = [[] for _ in periods]
     for stay in stays:
-        night = _first_night(stay)
-        if night is None or night >= stay.end:
+        local = stay.start_local
+        if local and not isinstance(local.tzinfo, ZoneInfo) and hub_zones:
+            # TripIt prints only an offset. Use airport facts only when a
+            # single overlapping arrival zone agrees with the printed clock.
+            zones = {
+                hub_zones[f.destination]
+                for f in flights
+                if f.destination
+                and f.destination in hub_zones
+                and stay.start <= f.arrives < stay.end
+            }
+            if len(zones) == 1:
+                zoned = local.astimezone(zones.pop())
+                if zoned.utcoffset() == local.utcoffset():
+                    local = zoned
+        night = _first_night(local)
+        day_use = night is not None and night >= stay.end
+        if night is None or day_use:
             # A day-use booking has no night. Keep it where its booked hours fall.
             primary = _primary_period(stay, periods)
             if primary is None:
@@ -927,7 +959,7 @@ def _segments(
             start = max(stay.start, period.start or stay.start)
             end = min(stay.end, period.end or stay.end)
             if start < end:
-                assigned[i].append(replace(stay, start=start, end=end))
+                assigned[i].append(replace(stay, start=start, end=end, day_use=day_use))
 
     segments: list[Ground | Transit] = []
     flight_index = 0
@@ -937,7 +969,7 @@ def _segments(
             kind = HOME
         else:
             kind = STAY if rooms else PASS_THROUGH
-        rooms.sort(key=lambda stay: stay.start)
+        rooms.sort(key=lambda stay: (stay.start, stay.end, stay.name, stay.address or ""))
         # Consecutive flights may have no intervening ground.
         while flight_index < len(flights) and (
             period.end is None or flights[flight_index].departs < period.end
@@ -957,6 +989,7 @@ class Timeline:
         *,
         home_address: str | None,
         home_airports: frozenset[str] = frozenset(),
+        hub_zones: dict[str, ZoneInfo] | None = None,
         transports: list[Transport] | tuple[Transport, ...] = (),
         attendances: tuple[AttendancePresence, ...] = (),
         attendance_scopes: tuple[AttendanceScope, ...] = (),
@@ -972,6 +1005,7 @@ class Timeline:
             _dedupe(list(transports), scheduled),
             _stays(records, []),
             frozenset(code.strip().upper() for code in home_airports if code),
+            hub_zones,
         )
 
     def at(self, at: datetime, presence: bool = True) -> Place:
@@ -987,22 +1021,26 @@ class Timeline:
             item
             for item in self._attendances
             if presence
-            and (segment.start is None or segment.start <= item.start)
             and item.start <= at < item.day_end
+            and (segment.start is None or item.end > segment.start)
         ]
         for item in windows:
             if at < item.end:
-                return Place(VENUE, item.address)
+                return Place(VENUE, item.address, item.identity)
         if not segment.stays:
             return Place(HOME, self._home) if segment.kind == HOME else Place(HUB, segment.hub)
-        for stay in reversed(segment.stays):
-            if stay.start <= at < stay.end:
-                return Place(STAY, stay.address)
+        active = (s for s in segment.stays if s.start <= at < s.end)
+        room = max(active, key=lambda s: (s.day_use, s.start), default=None)
+        if room:
+            return Place(STAY, room.address, lodging_state="occupied")
         if at < segment.stays[0].start:
-            return Place(STAY, segment.stays[0].address)
+            return Place(STAY, segment.stays[0].address, lodging_state="upcoming")
         left = max((stay for stay in segment.stays if stay.end <= at), key=lambda s: s.end)
-        if windows and any(scope.start <= at < scope.end for scope in self._scopes):
+        if windows:
             latest = max(windows, key=lambda item: item.end)
-            if left.end <= latest.end:
-                return Place(VENUE, latest.address)
-        return Place(STAY, left.address)
+            if left.end <= latest.end and any(
+                scope.identity == latest.identity and scope.start <= at < scope.end
+                for scope in self._scopes
+            ):
+                return Place(VENUE, latest.address, latest.identity)
+        return Place(STAY, left.address, lodging_state="released")
