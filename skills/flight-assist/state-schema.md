@@ -371,10 +371,10 @@ this file, and it does not change the flight, index, config, or
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "flights": {
     "12345": {
-      "schema_version": 1,
+      "schema_version": 2,
       "signature": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "deadlines": {"google": "2026-05-18T16:00:00+00:00"}
     }
@@ -384,7 +384,7 @@ this file, and it does not change the flight, index, config, or
 
 The file is limited to 768 KiB and 2,048 flight rows. Keys inside `flights` are
 canonical positive decimal flight IDs of at most 20 digits. The file and each
-flight row require `schema_version` with the plain integer `1`. Each row also
+flight row require `schema_version` with the plain integer `2` on new writes. Each row also
 requires the lowercase SHA-256 quota scope signature and one or both provider
 deadlines (`google`, `tomtom`) as UTC RFC 3339 timestamps. It may include
 `hint`, an object with exactly `kind` (`quota_refusal` or `failed_probe`) and
@@ -394,8 +394,9 @@ provider responses, or notice state.
 
 Only explicit provider quota replies create or extend deadlines. A new deadline
 is capped at 30 minutes from the refusal and at the latest leave-by at that time.
-Google deadlines are also capped at the next Pacific midnight.
-Neither a clock rollback nor a change to leave-by shortens a recorded deadline.
+Precheck caps Google deadlines at the next Pacific midnight when writing them
+and checks the cap again when reading or pruning. The leave-by cap is set when
+the refusal is recorded.
 The scope follows the flight and departure airport, independent of the origin,
 GPS availability, or departure time. Traffic rechecks still use the exact route
 inputs. Precheck prunes expired deadlines and inactive flight IDs. It prefers an
@@ -413,8 +414,12 @@ quota state. Present malformed, unreadable, or unsupported state is not treated
 as empty. Precheck reports how to restore the file and withholds Maps decisions
 without stopping flight polling or unrelated and pending notices. A failed
 save leaves the previous record in place and withholds new Maps decisions for
-the rest of the cycle. Schema 1 has no supported older version to migrate on
-read. A rollback to the earlier v9 precheck ignores the file.
+the rest of the cycle. Precheck accepts
+schema 1 and upgrades retained rows during pruning. Schema 1 did not guarantee
+that Google deadlines stayed within the refusal day. For these rows, precheck
+uses the next Pacific midnight after the earliest possible refusal (the deadline
+minus 30 minutes). This can expire a legacy hold issued just after midnight
+early. A schema-1-only reader refuses schema 2 with a repair diagnostic.
 
 ## Atomic Writes
 

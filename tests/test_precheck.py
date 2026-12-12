@@ -3517,7 +3517,11 @@ def test_failed_early_refresh_retries_on_the_next_flight_poll(state_root: Path, 
 @pytest.mark.parametrize(
     ("raw", "mode", "diagnostic"),
     [
-        ('{"schema_version":2,"flights":{}}', 0o600, "Restore a readable schema-1 quota file"),
+        (
+            '{"schema_version":3,"flights":{}}',
+            0o600,
+            "Restore a readable schema-1 or schema-2 quota file",
+        ),
         ('{"schema_version":1,"flights":{}}', 0o666, "Expected quota file mode 0600"),
         (
             json.dumps(
@@ -3622,7 +3626,7 @@ def test_google_quota_survives_tomtom_success_and_next_cycle(state_root, monkeyp
         precheck._run_cycle(now_utc=first)
         quota_file = state_root / "maps-quota.json"
         data = json.loads(quota_file.read_bytes())
-        assert data["flights"]["12345"]["schema_version"] == 1
+        assert data["flights"]["12345"]["schema_version"] == 2
         assert data["flights"]["12345"]["deadlines"] == {
             "google": (first + timedelta(minutes=30)).isoformat()
         }
@@ -3815,8 +3819,9 @@ def test_both_cooling_probes_once_per_poll_and_timeout_does_not_extend(state_roo
     ("day", "reset_hour"),
     [("2026-05-18", 7), ("2026-12-08", 8)],
 )
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
 def test_persisted_google_daily_hold_expires_at_pacific_midnight(
-    state_root, monkeypatch, day, reset_hour
+    state_root, monkeypatch, day, reset_hour, legacy
 ):
     import maps_client
 
@@ -3854,7 +3859,16 @@ def test_persisted_google_daily_hold_expires_at_pacific_midnight(
     }
     fetch.assert_not_called()
 
-    clock.return_value = reset.astimezone(precheck.PACIFIC).date().isoformat()
+    if legacy:
+        # A pre-fix poll at 23:55 persisted a full 30-minute cooldown.
+        data = json.loads(path.read_bytes())
+        data["schema_version"] = 1
+        row = data["flights"]["12345"]
+        row["schema_version"] = 1
+        row["deadlines"]["google"] = (reset + timedelta(minutes=25)).isoformat()
+        path.write_text(json.dumps(data))
+
+    clock.return_value = (datetime.fromisoformat(day) + timedelta(days=1)).date().isoformat()
     assert query(reset + timedelta(minutes=5)) is google
     fetch.assert_called_once()
     assert json.loads(path.read_bytes())["flights"] == {}

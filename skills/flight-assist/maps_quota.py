@@ -7,15 +7,17 @@ import os
 import re
 import stat
 import tempfile
-from datetime import datetime
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
 from maps_client import MapsProvider
+from maps_daily import PACIFIC
 from state import state_dir
 
 _FILENAME = "maps-quota.json"
-QUOTA_SCHEMA_VERSION: Literal[1] = 1
+QUOTA_SCHEMA_VERSION: Literal[2] = 2
+MAPS_QUOTA_HOLD = timedelta(minutes=30)
 _MAX_ROWS = 2048
 _MAX_BYTES = 768 * 1024
 _PROVIDERS = ("google", "tomtom")
@@ -32,7 +34,7 @@ class QuotaHint(TypedDict):
 
 
 class QuotaRow(TypedDict):
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2]
     signature: str
     deadlines: dict[MapsProvider, str]
     hint: NotRequired[QuotaHint]
@@ -50,8 +52,11 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
 def _validated_rows(data: object) -> dict[str, QuotaRow]:
     if not isinstance(data, dict) or set(data) != {"schema_version", "flights"}:
         raise ValueError("Invalid quota store shape.")
-    if type(data["schema_version"]) is not int or data["schema_version"] != QUOTA_SCHEMA_VERSION:
-        raise ValueError("Unsupported quota store version (expected 1).")
+    if type(data["schema_version"]) is not int or data["schema_version"] not in (
+        1,
+        QUOTA_SCHEMA_VERSION,
+    ):
+        raise ValueError("Unsupported quota store version (expected 1 or 2).")
     rows = data["flights"]
     if not isinstance(rows, dict) or len(rows) > _MAX_ROWS:
         raise ValueError("Invalid quota store flight collection.")
@@ -63,8 +68,11 @@ def _validated_rows(data: object) -> dict[str, QuotaRow]:
             {"schema_version", "signature", "deadlines", "hint"},
         ):
             raise ValueError("Invalid quota store flight record.")
-        if type(row["schema_version"]) is not int or row["schema_version"] != QUOTA_SCHEMA_VERSION:
-            raise ValueError("Unsupported quota store flight record version (expected 1).")
+        if type(row["schema_version"]) is not int or row["schema_version"] not in (
+            1,
+            data["schema_version"],
+        ):
+            raise ValueError("Unsupported quota store flight record version.")
         signature = row["signature"]
         if not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature):
             raise ValueError("Invalid quota store route signature.")
@@ -89,6 +97,40 @@ def _validated_rows(data: object) -> dict[str, QuotaRow]:
             ):
                 raise ValueError("Invalid quota store recovery hint.")
     return rows
+
+
+def next_pacific_midnight(at: datetime) -> datetime:
+    tomorrow = at.astimezone(PACIFIC).date() + timedelta(days=1)
+    return datetime.combine(tomorrow, time.min, tzinfo=PACIFIC).astimezone(UTC)
+
+
+def _active_row(row: QuotaRow, now_utc: datetime) -> QuotaRow | None:
+    deadlines: dict[MapsProvider, str] = {}
+    for provider, raw in row["deadlines"].items():
+        deadline = datetime.fromisoformat(raw)
+        if deadline <= now_utc:
+            continue
+        if provider == "google":
+            cap_from = now_utc
+            if row["schema_version"] == 1:
+                # Legacy rows lack a refusal time. Use the earliest possible
+                # refusal so an ambiguous deadline cannot extend yesterday's hold.
+                cap_from = min(cap_from, deadline - MAPS_QUOTA_HOLD)
+            deadline = min(deadline, next_pacific_midnight(cap_from))
+            if deadline <= now_utc:
+                continue
+            raw = deadline.isoformat()
+        deadlines[provider] = raw
+    if not deadlines:
+        return None
+    kept: QuotaRow = {
+        "schema_version": QUOTA_SCHEMA_VERSION,
+        "signature": row["signature"],
+        "deadlines": deadlines,
+    }
+    if (hint := row.get("hint")) and hint["provider"] in deadlines:
+        kept["hint"] = hint
+    return kept
 
 
 class MapsQuotaStore:
@@ -124,33 +166,20 @@ class MapsQuotaStore:
             rows = _validated_rows(json.loads(raw, object_pairs_hook=_unique_keys))
         except (OSError, ValueError, RecursionError) as error:
             raise QuotaError(
-                f"Cannot load {path} ({error}). Restore a readable schema-1 quota file."
+                f"Cannot load {path} ({error}). Restore a readable schema-1 or schema-2 quota file."
             ) from error
         return cls(path, rows)
 
-    def get(self, flight_id: int) -> QuotaRow | None:
-        return self._rows.get(str(flight_id))
+    def get(self, flight_id: int, *, now_utc: datetime) -> QuotaRow | None:
+        row = self._rows.get(str(flight_id))
+        return _active_row(row, now_utc) if row is not None else None
 
     def prune(self, *, now_utc: datetime, active_ids: set[int]) -> None:
-        active = {str(flight_id) for flight_id in active_ids}
-        updated: dict[str, QuotaRow] = {}
-        for key, row in self._rows.items():
-            if key not in active:
-                continue
-            deadlines: dict[MapsProvider, str] = {
-                provider: deadline
-                for provider, deadline in row["deadlines"].items()
-                if now_utc < datetime.fromisoformat(deadline)
-            }
-            if deadlines:
-                kept: QuotaRow = {
-                    "schema_version": QUOTA_SCHEMA_VERSION,
-                    "signature": row["signature"],
-                    "deadlines": deadlines,
-                }
-                if (hint := row.get("hint")) and hint["provider"] in deadlines:
-                    kept["hint"] = hint
-                updated[key] = kept
+        updated = {
+            str(flight_id): row
+            for flight_id in active_ids
+            if (row := self.get(flight_id, now_utc=now_utc)) is not None
+        }
         self._save(updated)
 
     def update(self, flight_id: int, row: QuotaRow | None) -> None:

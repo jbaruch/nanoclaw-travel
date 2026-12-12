@@ -29,7 +29,7 @@ def quota_path(tmp_path, monkeypatch):
 
 def _row() -> QuotaRow:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "signature": SIGNATURE,
         "deadlines": {"google": (NOW + timedelta(minutes=5)).isoformat()},
     }
@@ -38,14 +38,14 @@ def _row() -> QuotaRow:
 def test_absent_then_private_round_trip(quota_path):
     with notification_store(now_utc=NOW):
         quota = MapsQuotaStore.load()
-        assert quota.get(1) is None
+        assert quota.get(1, now_utc=NOW) is None
         quota.prune(now_utc=NOW, active_ids={1})
         assert not quota_path.exists()
         quota.update(1, _row())
     assert stat.S_IMODE(quota_path.stat().st_mode) == 0o600
-    assert json.loads(quota_path.read_bytes()) == {"schema_version": 1, "flights": {"1": _row()}}
+    assert json.loads(quota_path.read_bytes()) == {"schema_version": 2, "flights": {"1": _row()}}
     with notification_store(now_utc=NOW):
-        assert MapsQuotaStore.load().get(1) == _row()
+        assert MapsQuotaStore.load().get(1, now_utc=NOW) == _row()
 
 
 @pytest.mark.parametrize(
@@ -53,7 +53,7 @@ def test_absent_then_private_round_trip(quota_path):
     [
         b"{",
         b"\xff",
-        b'{"schema_version":2,"flights":{}}',
+        b'{"schema_version":3,"flights":{}}',
         b'{"schema_version":true,"flights":{}}',
         b'{"schema_version":1,"flights":{},"flights":{}}',
     ],
@@ -62,7 +62,7 @@ def test_present_invalid_store_is_not_empty_or_rewritten(quota_path, raw):
     quota_path.write_bytes(raw)
     quota_path.chmod(0o600)
     with notification_store(now_utc=NOW):
-        with pytest.raises(QuotaError, match=r"Restore a readable schema-1 quota file"):
+        with pytest.raises(QuotaError, match=r"Restore a readable schema-1 or schema-2 quota file"):
             MapsQuotaStore.load()
     assert quota_path.read_bytes() == raw
 
@@ -85,7 +85,7 @@ def test_quota_file_owned_by_another_uid_is_rejected(quota_path, monkeypatch):
     "row_extras",
     [
         pytest.param(None, id="missing-row-version"),
-        pytest.param({"schema_version": 2}, id="unsupported-row-version"),
+        pytest.param({"schema_version": 3}, id="unsupported-row-version"),
         pytest.param({"schema_version": True}, id="boolean-row-version"),
         pytest.param({"schema_version": 1.0}, id="float-row-version"),
         pytest.param({"schema_version": "1"}, id="string-row-version"),
@@ -107,7 +107,7 @@ def test_read_and_write_validate_the_whole_row(quota_path, row_extras):
         with pytest.raises(QuotaError, match="Cannot save"):
             MapsQuotaStore.load().update(1, cast(QuotaRow, invalid))
         assert not quota_path.exists()
-        quota_path.write_text(json.dumps({"schema_version": 1, "flights": {"1": invalid}}))
+        quota_path.write_text(json.dumps({"schema_version": 2, "flights": {"1": invalid}}))
         quota_path.chmod(0o600)
         with pytest.raises(QuotaError, match="Cannot load"):
             MapsQuotaStore.load()
@@ -133,14 +133,14 @@ def test_prune_drops_expired_provider_hint_expired_row_and_inactive_id(quota_pat
     with notification_store(now_utc=later):
         quota = MapsQuotaStore.load()
         quota.prune(now_utc=later, active_ids={1, 2})
-        assert quota.get(1) == {
-            "schema_version": 1,
+        assert quota.get(1, now_utc=NOW) == {
+            "schema_version": 2,
             "signature": SIGNATURE,
             "deadlines": {"tomtom": mixed["deadlines"]["tomtom"]},
         }
-        assert quota.get(2) is None
-        assert quota.get(3) is None
-        assert MapsQuotaStore.load().get(1) == quota.get(1)
+        assert quota.get(2, now_utc=NOW) is None
+        assert quota.get(3, now_utc=NOW) is None
+        assert MapsQuotaStore.load().get(1, now_utc=NOW) == quota.get(1, now_utc=NOW)
 
 
 def test_failed_atomic_replace_keeps_previous_bytes_and_cleans_temp(quota_path, monkeypatch):
@@ -157,7 +157,7 @@ def test_failed_atomic_replace_keeps_previous_bytes_and_cleans_temp(quota_path, 
         with pytest.raises(QuotaError, match="Check quota file and directory access"):
             quota.update(1, None)
         assert not quota.available
-        assert quota.get(1) == _row()
+        assert quota.get(1, now_utc=NOW) == _row()
     assert quota_path.read_bytes() == original
     assert list(quota_path.parent.glob(".maps-quota-*")) == []
 
@@ -177,6 +177,6 @@ def test_interrupted_replace_propagates_and_cleans_temp(quota_path, monkeypatch,
         with pytest.raises(type(interruption)) as raised:
             quota.update(1, None)
         assert raised.value is interruption
-        assert quota.get(1) == _row()
+        assert quota.get(1, now_utc=NOW) == _row()
     assert quota_path.read_bytes() == original
     assert list(quota_path.parent.glob(".maps-quota-*")) == []
