@@ -990,7 +990,8 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
         selected = {}
         resolved_selectors = {}
         unavailable_keys = set()
-        for block in blocks if len(blocks) <= MAX_LEGS and busy_windows is not None else ():
+        selection_skipped = len(blocks) > MAX_LEGS or busy_windows is None
+        for block in () if selection_skipped else blocks:
             if block.end <= now or block.start > now + FORECAST_HORIZON:
                 unavailable_keys.add((block.identity, block.kind))
                 continue
@@ -1154,7 +1155,35 @@ def _ev_adjuster(config, route, distances, now, busy_windows=(), vehicles=None):
             for block in blocks
             if (block.identity, block.kind) in retained
         ]
-        return [block for block in adjusted if (block.identity, block.kind) not in retained], held
+        stamped = []
+        for block in adjusted:
+            if (block.identity, block.kind) in retained:
+                continue
+            key = (block.identity, block.kind)
+            vehicle = selected.get(key)
+            # Keep the adjuster's block object. Callers pin identity for an
+            # unchanged leg; only the alias field is filled in.
+            if vehicle and block.vehicle != vehicle:
+                object.__setattr__(block, "vehicle", vehicle)
+            elif (
+                vehicle is None
+                and block.vehicle is None
+                and (selection_skipped or key in unavailable_keys)
+            ):
+                # Unavailable inputs must not clear a published alias; only a
+                # selection that ran and resolved nothing clears it.
+                kept = next(
+                    (
+                        item.vehicle
+                        for item in current
+                        if (item.identity, item.kind) == key and item.vehicle
+                    ),
+                    None,
+                )
+                if kept:
+                    object.__setattr__(block, "vehicle", kept)
+            stamped.append(block)
+        return stamped, held
 
     return adjust
 

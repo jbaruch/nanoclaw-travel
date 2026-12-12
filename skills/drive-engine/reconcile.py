@@ -72,6 +72,9 @@ class DesiredBlock:
     gps_seam: str = ""
     # Sweep-local airport route that supplied baseline_seconds, not calendar labels.
     route_key: tuple[str, str] | None = None
+    # Canonical Tessie alias for this leg, when the sweep resolved one. Notice-facing
+    # for the charge reader via extendedProperties.shared; absent means unresolved.
+    vehicle: str | None = None
 
 
 @dataclass(frozen=True)
@@ -341,6 +344,7 @@ def _needs_update(current: ParsedBlock, desired: DesiredBlock) -> bool:
         or current.destination != desired.destination
         or current.gps_seam != desired.gps_seam
         or current.window_end != desired.window_end
+        or current.vehicle != (desired.vehicle or None)
     ):
         return True
     # A block displayed in a zone other than the operator's current one

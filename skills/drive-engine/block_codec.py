@@ -212,6 +212,8 @@ class ParsedBlock:
     start: datetime | None = field(default=None, compare=False)
     end: datetime | None = field(default=None, compare=False)
     gps_seam: str = ""
+    # `extendedProperties.shared.tessie_vehicle`, read for unified blocks only.
+    vehicle: str | None = None
 
 
 def _event_start_timezone(event: object) -> str | None:
@@ -271,6 +273,14 @@ def _event_extended_private(event: object) -> dict | None:
         return None
     private = ext.get("private")
     return private if isinstance(private, dict) else None
+
+
+def _event_shared_vehicle(event: object) -> str | None:
+    """The alias on `extendedProperties.shared.tessie_vehicle`, or None."""
+    ext = event.get("extendedProperties") if isinstance(event, dict) else None
+    shared = ext.get("shared") if isinstance(ext, dict) else None
+    value = shared.get("tessie_vehicle") if isinstance(shared, dict) else None
+    return value if isinstance(value, str) and value else None
 
 
 def _parse_extended_block(private: dict, event_id: str | None) -> ParsedBlock | None:
@@ -340,6 +350,7 @@ def parse_block(event: object) -> ParsedBlock | None:
                 duration_seconds=int((bounds[1] - bounds[0]).total_seconds()) if bounds else None,
                 start=bounds[0] if bounds else None,
                 end=bounds[1] if bounds else None,
+                vehicle=_event_shared_vehicle(event),
             )
 
     return None

@@ -301,6 +301,72 @@ def test_horizon_and_unrelated_charge_rows_do_not_start_extra_provider_reads(mon
     assert result[0].start == block.start - timedelta(minutes=30)
     assert result[1] is far
     assert calls == ["Car"]
+    assert result[0].vehicle == "Car"
+
+
+def test_person_vehicle_alias_is_stamped_for_the_charge_reader(monkeypatch):
+    from dataclasses import replace
+
+    from calendar_apply import build_create_args
+    from reconcile import DesiredBlock
+    from reconcile_sweep import _ev_adjuster
+
+    class Provider:
+        def __init__(self, **_kwargs):
+            pass
+
+        def vehicle(self, selector):
+            return "Bradbury" if selector == "Bradbury" else None
+
+        def estimate(self, *_args):
+            return None
+
+        def navigation(self):
+            return []
+
+        def unavailable(self):
+            pass
+
+    monkeypatch.setattr(owner, "TeslaPlanning", Provider)
+    assigned = DesiredBlock(
+        "practice",
+        "meeting_outbound",
+        "Drive",
+        NOW + timedelta(hours=4),
+        NOW + timedelta(hours=5),
+        "Home",
+        "Pool",
+        1800,
+        NOW + timedelta(hours=5),
+    )
+    unresolved = replace(assigned, identity="other")
+    preferences = {
+        "schema_version": 1,
+        "stop_minutes": 30,
+        "reserve_percent": 10,
+        "cold_allowance_percent": 0,
+        "highway_allowance_percent": 0,
+        "default_vehicle": "OwnerCar",
+        "event_vehicles": {},
+        "person_vehicles": {"Sam": "Bradbury"},
+        "event_drivers": {"practice": "Sam"},
+        "destination_charges": [],
+    }
+    adjust = _ev_adjuster(
+        {"ev_planning": preferences}, lambda *_: None, {("Home", "Pool"): 20}, NOW
+    )
+    result, held = adjust([assigned, unresolved], [], [])
+    assert held == []
+    by_id = {block.identity: block for block in result}
+    assert by_id["practice"].vehicle == "Bradbury"
+    shared = build_create_args(by_id["practice"], calendar_id="primary")["extendedProperties"]
+    assert shared["shared"]["tessie_vehicle"] == "Bradbury"
+    assert "tessie_vehicle" not in shared["private"]
+    assert by_id["other"].vehicle is None
+    assert (
+        "shared"
+        not in build_create_args(by_id["other"], calendar_id="primary")["extendedProperties"]
+    )
 
 
 def test_installed_prefixed_consumer_never_uses_a_source_clone_provider(tmp_path, monkeypatch):
@@ -509,3 +575,140 @@ def test_source_clone_default_lookup_uses_declared_repo_root_without_path_overri
         declared / "skills/tessie-ops/scripts/tessie-read.py",
         declared / "skills/tessie-charge/scripts/tessie-charge.py",
     )
+
+
+def test_transient_vehicle_lookup_failure_keeps_published_alias(monkeypatch):
+    from block_codec import ParsedBlock
+    from reconcile import DesiredBlock
+    from reconcile_sweep import _ev_adjuster
+
+    class Provider:
+        def __init__(self, **_kwargs):
+            pass
+
+        def vehicle(self, selector):
+            return None
+
+        def estimate(self, *_args):
+            return None
+
+        def navigation(self):
+            return []
+
+        def unavailable(self):
+            pass
+
+    monkeypatch.setattr(owner, "TeslaPlanning", Provider)
+    block = DesiredBlock(
+        "practice",
+        "meeting_outbound",
+        "Drive",
+        NOW + timedelta(hours=4),
+        NOW + timedelta(hours=5),
+        "Home",
+        "Pool",
+        1800,
+        NOW + timedelta(hours=5),
+    )
+    preferences = {
+        "schema_version": 1,
+        "stop_minutes": 30,
+        "reserve_percent": 10,
+        "cold_allowance_percent": 0,
+        "highway_allowance_percent": 0,
+        "default_vehicle": "OwnerCar",
+        "event_vehicles": {},
+        "person_vehicles": {},
+        "event_drivers": {},
+        "destination_charges": [],
+    }
+    adjust = _ev_adjuster(
+        {"ev_planning": preferences}, lambda *_: None, {("Home", "Pool"): 20}, NOW
+    )
+    current = ParsedBlock(
+        generation="unified", identity="practice", kind="meeting_outbound", vehicle="Bradbury"
+    )
+    result, _held = adjust([block], [], [current])
+    assert [b.vehicle for b in result] == ["Bradbury"]
+    # The adjuster stamps the block in place, so use a fresh one.
+    from dataclasses import replace
+
+    result, _held = adjust([replace(block, vehicle=None)], [], [])
+    assert [b.vehicle for b in result] == [None]
+
+
+def _alias_case(monkeypatch, busy_windows, vehicle_result, unavailable_calls=None):
+    from block_codec import ParsedBlock
+    from reconcile import DesiredBlock
+    from reconcile_sweep import _ev_adjuster
+
+    class Provider:
+        def __init__(self, **_kwargs):
+            pass
+
+        def vehicle(self, selector):
+            return vehicle_result
+
+        def estimate(self, *_args):
+            return None
+
+        def navigation(self):
+            return []
+
+        def unavailable(self):
+            if unavailable_calls is not None:
+                unavailable_calls.append(1)
+
+    monkeypatch.setattr(owner, "TeslaPlanning", Provider)
+    block = DesiredBlock(
+        "practice",
+        "meeting_outbound",
+        "Drive",
+        NOW + timedelta(hours=4),
+        NOW + timedelta(hours=5),
+        "Home",
+        "Pool",
+        1800,
+        NOW + timedelta(hours=5),
+    )
+    preferences = {
+        "schema_version": 1,
+        "stop_minutes": 30,
+        "reserve_percent": 10,
+        "cold_allowance_percent": 0,
+        "highway_allowance_percent": 0,
+        "default_vehicle": "OwnerCar",
+        "event_vehicles": {},
+        "person_vehicles": {},
+        "event_drivers": {},
+        "destination_charges": [],
+    }
+    adjust = _ev_adjuster(
+        {"ev_planning": preferences},
+        lambda *_: None,
+        {("Home", "Pool"): 20},
+        NOW,
+        busy_windows,
+    )
+    current = ParsedBlock(
+        generation="unified", identity="practice", kind="meeting_outbound", vehicle="Bradbury"
+    )
+    result, _held = adjust([block], [], [current])
+    return result
+
+
+def test_incomplete_calendar_read_keeps_published_alias(monkeypatch):
+    result = _alias_case(monkeypatch, None, None)
+    assert [b.vehicle for b in result] == ["Bradbury"]
+
+
+def test_provider_unavailable_keeps_published_alias(monkeypatch):
+    calls = []
+    result = _alias_case(monkeypatch, (), None, calls)
+    assert [b.vehicle for b in result] == ["Bradbury"]
+
+
+def test_resolved_selection_replaces_published_alias(monkeypatch):
+    # Selection ran with available inputs: the current resolution wins over the old alias.
+    result = _alias_case(monkeypatch, (), "OwnerCar")
+    assert [b.vehicle for b in result] == ["OwnerCar"]

@@ -171,7 +171,7 @@ def build_create_args(desired: DesiredBlock, *, calendar_id: str) -> dict:
         "description": _human_description(desired),
         "transparency": "opaque",
         "colorId": _DRIVE_BLOCK_COLOR_ID,
-        "extendedProperties": _desired_extended_properties(desired),
+        "extendedProperties": _desired_extended_properties(desired, clear_unresolved=False),
     }
 
 
@@ -189,7 +189,7 @@ def _human_description(desired: DesiredBlock) -> str:
     return human_description(desired.origin, desired.destination, desired.charging_note)
 
 
-def _desired_extended_properties(desired: DesiredBlock) -> dict:
+def _desired_extended_properties(desired: DesiredBlock, *, clear_unresolved: bool) -> dict:
     """The machine-state `extendedProperties` body for a desired leg (#178).
 
     Nested under the event's top-level `extendedProperties` key. drive-engine
@@ -198,8 +198,13 @@ def _desired_extended_properties(desired: DesiredBlock) -> dict:
     properties on a drive block — so whether Calendar merges or replaces the map
     on patch does not matter: every write re-asserts the COMPLETE `dengine_*` set,
     and there is no foreign private key on a managed block to preserve.
+
+    A resolved vehicle alias is published on `shared.tessie_vehicle` for the
+    charge reader. `private.dengine_*` stays the drive-engine state. Create omits
+    `shared` when nothing resolved. Patch sends `tessie_vehicle: null` in that
+    case so Calendar drops a stale alias (patch merges shared keys).
     """
-    return build_extended_properties(
+    properties = build_extended_properties(
         identity=desired.identity,
         kind=desired.kind,
         baseline_seconds=desired.baseline_seconds,
@@ -209,6 +214,11 @@ def _desired_extended_properties(desired: DesiredBlock) -> dict:
         window_end=desired.window_end,
         gps_seam=desired.gps_seam,
     )
+    if desired.vehicle:
+        properties["shared"] = {"tessie_vehicle": desired.vehicle}
+    elif clear_unresolved:
+        properties["shared"] = {"tessie_vehicle": None}
+    return properties
 
 
 def build_patch_args(desired: DesiredBlock, *, event_id: str, calendar_id: str) -> dict:
@@ -238,7 +248,7 @@ def build_patch_args(desired: DesiredBlock, *, event_id: str, calendar_id: str) 
         "location": desired.destination,
         "description": _human_description(desired),
         "colorId": _DRIVE_BLOCK_COLOR_ID,
-        "extendedProperties": _desired_extended_properties(desired),
+        "extendedProperties": _desired_extended_properties(desired, clear_unresolved=True),
     }
 
 

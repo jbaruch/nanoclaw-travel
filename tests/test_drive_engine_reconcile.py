@@ -120,6 +120,34 @@ def test_route_duration_change_alone_triggers_update():
     assert plan.updates[0].event_id == "e1"
 
 
+def _vehicle_plan(current_vehicle, desired_vehicle):
+    from dataclasses import replace
+
+    ident = "STN-CPH-20200712T0900Z"
+    return plan_reconcile(
+        [replace(desired(ident), vehicle=desired_vehicle)],
+        [replace(unified_block(ident, event_id="e1"), vehicle=current_vehicle)],
+    )
+
+
+def test_vehicle_only_change_is_an_update():
+    plan = _vehicle_plan("OwnerCar", "Bradbury")
+    assert len(plan.updates) == 1
+
+
+def test_block_without_published_vehicle_gets_it_written():
+    assert len(_vehicle_plan(None, "Bradbury").updates) == 1
+
+
+def test_stale_vehicle_is_cleared_when_unresolved():
+    assert len(_vehicle_plan("Bradbury", None).updates) == 1
+
+
+def test_same_vehicle_is_noop():
+    assert _vehicle_plan("Bradbury", "Bradbury").is_noop
+    assert _vehicle_plan(None, None).is_noop
+
+
 # --- #309: an existing meeting block converges to the operator's zone ---------
 
 
