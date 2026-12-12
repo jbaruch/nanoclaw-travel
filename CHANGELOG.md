@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.49 — 2026-12-12
+
+- Add the flight-bounded travel timeline for #446. It resolves lodging availability, day rooms and conference attendance. UTC check-in determines stay assignment and ordering, and local 02:00 is diagnostic metadata only. Drive Engine migration follows separately.
+
 ## 0.3.48 — 2026-12-11
 
 - Write the resolved Tessie vehicle alias on a drive block as `extendedProperties.shared.tessie_vehicle`, and clear that key on patch when the leg no longer resolves. Private `dengine_*` state is unchanged. A changed or missing alias on an existing block now triggers a patch, and a transient vehicle lookup failure keeps the published alias.
