@@ -63,6 +63,7 @@ def build(rooms=(), flights=(), attendance=()):
         home_address="House",
         home_airports=frozenset({"aaa"}),
         transports=flights,
+        hub_zones=dict.fromkeys(("AAA", "BBB", "CCC", "DDD", "EEE"), ZoneInfo("UTC")),
         attendances=attendance,
         attendance_scopes=tuple(
             AttendanceScope(w.identity, w.start, w.day_end) for w in attendance
@@ -84,7 +85,7 @@ def build(rooms=(), flights=(), attendance=()):
             build(
                 [room(12, 33), room(37, 60, "Next")], [flight(5, 8), flight(42, 44, "BBB", "CCC")]
             ),
-            [(41, STAY, "Inn"), (44, STAY, "Next")],
+            [(36, STAY, "Inn"), (41, STAY, "Next"), (44, HUB, "CCC")],
             id="323",
         ),
         pytest.param(
@@ -94,12 +95,12 @@ def build(rooms=(), flights=(), attendance=()):
         ),
         pytest.param(
             build([room(15, 60)], [flight(17, 20)]),
-            [(16, HOME, "House"), (20, STAY, "Inn")],
+            [(16, STAY, "Inn"), (20, HUB, "BBB")],
             id="335-early-stamp",
         ),
         pytest.param(
             build([room(15, 60)], [flight(17, 22)], (window(20, 23, 24),)),
-            [(20, IN_TRANSIT, None), (22, VENUE, "Hall"), (22.5, VENUE, "Hall"), (23, STAY, "Inn")],
+            [(20, IN_TRANSIT, None), (22, VENUE, "Hall"), (22.5, VENUE, "Hall"), (23, HUB, "BBB")],
             id="350",
         ),
         pytest.param(
@@ -153,7 +154,7 @@ def build(rooms=(), flights=(), attendance=()):
                 [room(15, 34), room(36, 55, "Next")],
                 [flight(6, 9), flight(46, 47.75, "BBB", "CCC")],
             ),
-            [(45, STAY, "Inn"), (48, STAY, "Next")],
+            [(35, STAY, "Inn"), (45, STAY, "Next"), (48, HUB, "CCC")],
             id="445-reverse",
         ),
         pytest.param(
@@ -202,19 +203,17 @@ def test_positions(timeline, probes):
         assert (place.kind, place.address) == (kind, address)
 
 
-def test_first_night_uses_paired_check_in_offset_even_if_in_flight():
-    # 02:00 at UTC-5 is 07:00 UTC, in flight. Both UTC 02:00 and the
-    # longest overlap would incorrectly assign the hotel to the origin.
+def test_paired_stay_uses_check_in_even_when_first_night_is_in_flight():
     check_in = room(15, 16, offset=-5)
     check_in["summary"] = "Check-in: Inn"
     check_out = {**room(36, 37), "summary": "Check-out: Inn"}
     timeline = build([check_out, check_in], [flight(30, 33)])
-    assert timeline.at(t(29)) == Place(HOME, "House")
-    assert timeline.at(t(33)) == Place(STAY, "Inn", lodging_state="occupied")
+    assert timeline.at(t(29)) == Place(STAY, "Inn", lodging_state="occupied")
+    assert timeline.at(t(33)) == Place(HUB, "BBB")
 
 
 @pytest.mark.parametrize("clock", [None, "unreadable", "2024-04-01T15:00"])
-def test_missing_clock_uses_largest_overlap(clock):
+def test_missing_clock_uses_check_in(clock):
     booking = room(15, 32)
     if clock is None:
         del booking["start_local"]
@@ -225,17 +224,18 @@ def test_missing_clock_uses_largest_overlap(clock):
     assert timeline.at(t(27)) == Place(HUB, "BBB")
 
 
-def test_kept_hotel_resumes_only_at_its_hub():
+def test_stay_belongs_only_to_its_check_in_segment():
     timeline = build(
         [room(15, 90)], [flight(6, 9), flight(33, 36, "BBB", "CCC"), flight(58, 60, "CCC", "BBB")]
     )
-    assert timeline.at(t(30)) == timeline.at(t(61)) == Place(STAY, "Inn", lodging_state="occupied")
+    assert timeline.at(t(30)) == Place(STAY, "Inn", lodging_state="occupied")
+    assert timeline.at(t(61)) == Place(HUB, "BBB")
     assert timeline.at(t(37)) == Place(HUB, "CCC")
     assert [s.kind for s in timeline.segments if isinstance(s, Ground)] == [
         HOME,
         STAY,
         PASS_THROUGH,
-        STAY,
+        PASS_THROUGH,
     ]
 
 
@@ -293,12 +293,10 @@ def test_generated_segment_invariants():
             rooms = [
                 room(a + shift, b + rng.randint(-12, 12), f"Inn {hub}") for a, b, hub in bookings
             ]
-            # Count departures by the next UTC 02:00 independently of
-            # clamping. A shifted first night can precede the inbound flight.
+            # Count crossed departures independently of clamping.
             owners = {}
             for a, _, hub in bookings:
-                night = t(2 + 24 * ((a + shift - 2) // 24 + 1))
-                owners[f"Inn {hub}"] = sum(f.departs <= night for f in flights)
+                owners[f"Inn {hub}"] = sum(f.departs <= t(a + shift) for f in flights)
             timeline = build(rooms, flights)
             grounds = [s for s in timeline.segments if isinstance(s, Ground)]
             assert len(grounds) == len(flights) + 1
@@ -340,9 +338,9 @@ def test_generated_stamp_locality():
     for _ in range(20):
         stamps = [
             24 + rng.randrange(6),
-            62 + rng.randrange(6),
+            42 + rng.randrange(26),
             96 + rng.randrange(6),
-            136 + rng.randrange(6),
+            114 + rng.randrange(30),
         ]
 
         baseline = itinerary(stamps)
@@ -356,6 +354,7 @@ def test_generated_stamp_locality():
                         assert changed.at(t(hour)) == baseline.at(t(hour))
 
 
+@pytest.mark.parametrize("missing_clock", [False, True])
 @pytest.mark.parametrize(
     "arrival, day, overnight, probe",
     [
@@ -363,45 +362,63 @@ def test_generated_stamp_locality():
         ((8, 12), (10, 16), (9, 60), 13),
     ],
 )
-def test_day_use_wins_in_every_order(arrival, day, overnight, probe):
+def test_day_use_wins_in_every_order(arrival, day, overnight, probe, missing_clock):
     rooms = [room(day[0], day[1], "Day"), room(overnight[0], overnight[1], "Hotel")]
+    if missing_clock:
+        del rooms[0]["start_local"]
     for order in permutations(rooms):
         timeline = build(order, [flight(*arrival)])
         assert timeline.at(t(probe)).address == "Day"
         assert timeline.at(t(day[1])).address == "Hotel"
 
 
-def test_first_night_new_york_fall_back():
-    # The check-in is EDT, but 02:00 is EST (07:00 UTC), during the flight.
+@pytest.mark.parametrize("zone_source", ["booking", "hub", "unresolved", "invalid"])
+def test_first_night_new_york_fall_back(zone_source, caplog):
     booking = dict(
         type="Lodging",
         start="2024-11-02T19:00Z",
         start_local="2024-11-02T15:00-04:00",
         end="2024-11-03T16:00Z",
         location="Hotel",
-        timezone="America/New_York",
     )
     departure = datetime.fromisoformat("2024-11-03T06:30Z")
     arrival = datetime.fromisoformat("2024-11-03T09:00Z")
-    leg = Transport(departure, arrival, "AAA", "JFK")
-    timeline = build([booking], [leg])
-    assert timeline.at(arrival).address == "Hotel"
-    del booking["timezone"]
-    from_offset = Timeline(
-        [booking],
-        home_address=None,
-        transports=[leg],
-        hub_zones={"JFK": ZoneInfo("America/New_York")},
+    # The check-in anchors the hotel to New York before the departure.
+    route = ("JFK", "AAA") if zone_source == "hub" else ("AAA", "JFK")
+    leg = Transport(departure, arrival, *route)
+    if zone_source == "booking":
+        booking["timezone"] = "America/New_York"
+    if zone_source == "invalid":
+        booking["timezone"] = "Invalid/Zone"
+    zones = {"JFK": ZoneInfo("America/New_York")} if zone_source == "hub" else {}
+    timeline = Timeline([booking], home_address=None, transports=[leg], hub_zones=zones)
+    unresolved = zone_source in {"unresolved", "invalid"}
+    expected_night = datetime(2024, 11, 3, 6 if unresolved else 7, tzinfo=UTC)
+    ground = timeline.segments[0]
+    assert isinstance(ground, Ground)
+    assert ground.stays[0].first_night == expected_night
+    assert timeline.at(departure - timedelta(seconds=1)) == Place(
+        STAY, "Hotel", lodging_state="occupied", zone_unresolved=unresolved
     )
-    assert from_offset.at(arrival) == timeline.at(arrival)
-    assert timeline.at(departure - timedelta(seconds=1)).kind == HOME
+    assert timeline.at(arrival) == Place(HUB, route[1])
+    assert sum("zone_unresolved" in record.message for record in caplog.records) == unresolved
 
 
-def test_i5_first_night_moves_across_departure():
-    legs = [flight(5, 9), flight(34, 36, "BBB", "CCC")]
-    early, late = (build([room(start, 55)], legs) for start in (15, 27))
-    assert [early.at(t(h)).address for h in (10, 36)] == ["Inn", "CCC"]
-    assert [late.at(t(h)).address for h in (10, 36)] == ["BBB", "Inn"]
+def test_transport_spanning_day_room_keeps_check_in_segment_when_checkout_moves():
+    leg = flight(18, 20)
+    early, late = (build([room(15, end, "Day")], [leg]) for end in (22, 25))
+    for hour, kind, address in [(10, STAY, "Day"), (18, IN_TRANSIT, None), (30, HUB, "BBB")]:
+        assert early.at(t(hour)) == late.at(t(hour))
+        assert (early.at(t(hour)).kind, early.at(t(hour)).address) == (kind, address)
+
+
+@pytest.mark.parametrize("duration, expected", [(19.99, "Day"), (20, "Hotel"), (20.01, "Hotel")])
+def test_day_use_threshold_uses_unclamped_utc_duration(duration, expected):
+    timeline = build(
+        [room(10, 10 + duration, "Day"), room(15, 50, "Hotel")],
+        [flight(5, 8), flight(21, 23, "BBB", "CCC")],
+    )
+    assert timeline.at(t(16)).address == expected
 
 
 def test_i5_return_available_at_attendance_end():
@@ -422,13 +439,9 @@ def test_lodging_availability_and_landing_identity():
     assert timeline.at(t(54)).lodging_state == "released"
 
 
-def test_generated_i5_across_nights_and_venue_carry():
-    # #446 R1: "A stay belongs to the ground segment that contains its first night:
-    # the first 02:00 local after check-in, from `start_local`."
-    # Rule 5: "After a check-out, inside the segment → the stay last checked out
-    # of, or the venue carried over per #373."
-    # I5 exceptions: a different first-night segment changes its base, and a
-    # room released by window end removes the return until the end of that day.
+def test_generated_check_in_assignment_and_venue_carry():
+    # Assignment follows check-in across departures. Checkout by attendance
+    # end can extend venue carry, per #373.
     rng = random.Random(446242)
     legs = [flight(5, 9), flight(34, 36, "BBB", "CCC")]
     for _ in range(40):
@@ -437,21 +450,15 @@ def test_generated_i5_across_nights_and_venue_carry():
         for shift in (-12, rng.randint(-12, 12), 12):
             moved = start + shift
             original, changed = (build([room(a, 55)], legs) for a in (start, moved))
-            # Hours 2, 26 and 50 are the possible nights, including a
-            # shifted stamp before the first flight or during the second.
             for hour in range(60):
                 if 5 <= hour < 9 or 34 <= hour < 36:
                     assert original.at(t(hour)) == changed.at(t(hour)) == Place(IN_TRANSIT, None)
                     continue
                 for check_in, timeline in ((start, original), (moved, changed)):
-                    owner = 0 if check_in < 2 else 1 if check_in < 26 else 2
+                    owner = sum(leg.departs <= t(check_in) for leg in legs)
                     segment = 0 if hour < 5 else 1 if hour < 34 else 2
                     expected = "Inn" if segment == owner else ("House", "BBB", "CCC")[segment]
                     assert timeline.at(t(hour)).address == expected
-                if not min(start, moved) <= hour < max(start, moved):
-                    same_owner = all((start < night) == (moved < night) for night in (2, 26))
-                    if same_owner:
-                        assert original.at(t(hour)) == changed.at(t(hour))
 
             moved_end = end + shift
             original, changed = (
