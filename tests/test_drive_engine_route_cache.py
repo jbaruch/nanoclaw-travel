@@ -49,11 +49,12 @@ def sweep(maps: Maps, now: datetime, distances: dict | None = None):
 
 def test_distant_drive_is_reused_by_later_sweeps_within_the_ttl():
     first = Maps()
-    assert sweep(first, NOW)(*PAIR) == timedelta(minutes=30)
+    arrives = NOW + timedelta(days=10)
+    assert route_when(sweep(first, NOW), *PAIR, arrives=arrives) == timedelta(minutes=30)
     later = Maps(seconds=5400)
     distances: dict = {}
     route = sweep(later, NOW + timedelta(hours=23), distances)
-    assert route_when(route, *PAIR, arrives=NOW + timedelta(days=10)) == timedelta(minutes=30)
+    assert route_when(route, *PAIR, arrives=arrives) == timedelta(minutes=30)
     assert later.calls == []
     assert distances == {PAIR: 25.0}
 
@@ -120,7 +121,7 @@ def test_invalid_utf8_cache_routes_live(state):
 
 
 def test_a_departure_time_is_not_shifted_by_the_drive_duration():
-    sweep(Maps(seconds=6 * 3600), NOW)(*PAIR)
+    route_when(sweep(Maps(seconds=6 * 3600), NOW), *PAIR, starts=NOW + timedelta(hours=7))
     later = Maps(seconds=6 * 3600)
     route = sweep(later, NOW + timedelta(minutes=30))
     # A six-hour drive departing in seven hours is not near-term yet.
@@ -131,7 +132,7 @@ def test_a_departure_time_is_not_shifted_by_the_drive_duration():
 
 
 def test_a_drive_already_under_way_is_not_refreshed():
-    sweep(Maps(), NOW)(*PAIR)
+    route_when(sweep(Maps(), NOW), *PAIR, starts=NOW - timedelta(days=1))
     later = Maps()
     route = sweep(later, NOW + timedelta(minutes=30))
     assert route_when(route, *PAIR, starts=NOW - timedelta(days=1)) == timedelta(minutes=30)
@@ -159,14 +160,14 @@ def test_a_failed_near_term_refresh_is_retried_next_sweep():
 
 
 def test_a_past_arrival_is_not_refreshed():
-    sweep(Maps(), NOW)(*PAIR)
+    route_when(sweep(Maps(), NOW), *PAIR, arrives=NOW)
     later = Maps()
     route_when(sweep(later, NOW + timedelta(hours=1)), *PAIR, arrives=NOW)
     assert later.calls == []
 
 
 def test_a_failed_live_refresh_does_not_poison_cached_callers():
-    sweep(Maps(), NOW)(*PAIR)
+    route_when(sweep(Maps(), NOW), *PAIR, starts=NOW + timedelta(days=5))
     route = sweep(Maps(fail=True), NOW + timedelta(minutes=30))
     assert route_when(route, *PAIR, starts=NOW + timedelta(hours=1)) is None
     assert route_when(route, *PAIR, starts=NOW + timedelta(hours=1)) is None
@@ -193,3 +194,24 @@ def test_unchanged_live_departure_windows_reuse_the_cache_across_sweeps():
     assert route_when(route, PAIR[0], "New destination", starts=starts) == timedelta(minutes=45)
     assert route_when(route, "New origin", PAIR[1], starts=starts) == timedelta(minutes=45)
     assert later.calls == [PAIR, (PAIR[0], "New destination"), ("New origin", PAIR[1])]
+
+
+@pytest.mark.parametrize("anchor", ["starts", "arrives"])
+def test_rescheduled_distant_drive_refreshes_even_after_untimed_lookup(anchor):
+    original = NOW + timedelta(days=1)
+    changed = original + timedelta(hours=5)
+    first = Maps()
+    assert route_when(sweep(first, NOW), *PAIR, **{anchor: original}) == timedelta(minutes=30)
+    assert first.calls == [PAIR]
+
+    later = Maps(seconds=2700)
+    route = sweep(later, NOW + timedelta(minutes=30))
+    assert route(*PAIR) == timedelta(minutes=30)
+    assert route_when(route, *PAIR, **{anchor: changed}) == timedelta(minutes=45)
+    assert later.calls == [PAIR]
+
+    last = Maps()
+    assert route_when(
+        sweep(last, NOW + timedelta(hours=1)), *PAIR, **{anchor: changed}
+    ) == timedelta(minutes=45)
+    assert last.calls == []

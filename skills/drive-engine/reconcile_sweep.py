@@ -377,38 +377,36 @@ def make_route(
             estimate = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
             live = arrives >= now and estimate - now <= LIVE_ROUTE_HORIZON
         window = ""
-        if live:
-            if starts is not None:
-                window = f"start:{starts.astimezone(UTC).isoformat()}"
-            elif arrives is not None:
-                window = f"arrival:{arrives.astimezone(UTC).isoformat()}"
-            if key in asked:
-                if (
-                    live_memo[key] is not None
-                    and kept is not None
-                    and window not in kept.live_windows
-                ):
-                    save(key, replace(kept, live_windows=kept.live_windows | {window}))
-                return live_memo[key]
+        if starts is not None:
+            window = f"start:{starts.astimezone(UTC).isoformat()}"
+        elif arrives is not None:
+            window = f"arrival:{arrives.astimezone(UTC).isoformat()}"
+
+        if key in asked and live_memo[key] is not None:
+            if kept is not None and window:
+                windows = kept.windows | {window}
+                live_windows = kept.live_windows | {window} if live else kept.live_windows
+                if windows != kept.windows or live_windows != kept.live_windows:
+                    save(key, replace(kept, windows=windows, live_windows=live_windows))
+            return live_memo[key]
+        if not live and not window and key in memo:
+            return memo[key]
+        if kept is not None and now is not None:
+            horizon = LIVE_ROUTE_HORIZON if live else ROUTE_TTL
+            windows = kept.live_windows if live else kept.windows
             if (
-                kept is not None
-                and now is not None
-                and window in kept.live_windows
-                and timedelta(0) <= now - kept.fetched_at < LIVE_ROUTE_HORIZON
+                (not window or window in windows)
+                and timedelta(0) <= now - kept.fetched_at < horizon
+                and (not live or key not in asked)
             ):
                 if distances is not None and kept.km is not None:
                     distances[key] = kept.km
-                return timedelta(seconds=kept.seconds)
-        else:
-            if key in memo:
-                return memo[key]
-            if kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
-                if distances is not None and kept.km is not None:
-                    distances[key] = kept.km
-                memo[key] = timedelta(seconds=kept.seconds)
-                return memo[key]
-            if key in asked:
-                return live_memo[key]
+                duration = timedelta(seconds=kept.seconds)
+                if not live:
+                    memo[key] = duration
+                return duration
+        if key in asked:
+            return live_memo[key]
         asked.add(key)
 
         def remember(value: timedelta | None) -> timedelta | None:
@@ -443,10 +441,15 @@ def make_route(
             distances[key] = km
         remember(result)
         if now is not None:
-            windows = frozenset({window}) if live else frozenset()
-            if kept is not None and timedelta(0) <= now - kept.fetched_at < LIVE_ROUTE_HORIZON:
-                windows |= kept.live_windows
-            save(key, CachedRoute(int(seconds), km, now, windows))
+            windows = frozenset({window}) if window else frozenset()
+            live_windows = frozenset({window}) if live else frozenset()
+            if kept is not None:
+                age = now - kept.fetched_at
+                if timedelta(0) <= age < ROUTE_TTL:
+                    windows |= kept.windows
+                if timedelta(0) <= age < LIVE_ROUTE_HORIZON:
+                    live_windows |= kept.live_windows
+            save(key, CachedRoute(int(seconds), km, now, live_windows, windows))
         return result
 
     return _Router(route_at)

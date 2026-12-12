@@ -579,6 +579,12 @@ def test_repeat_sweep_routes_only_changed_new_or_traffic_near_legs(monkeypatch, 
     assert calls == []
     assert plans[-1].is_noop
 
+    events[:] = [meeting("one", "First venue", 54)]
+    assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 2
+    assert calls == [(home, "First venue"), ("First venue", home)]
+    assert len(plans[-1].updates) == 2
+    events[:] = [event]
+
     class InTrafficHorizon(_FrozenDatetime):
         @classmethod
         def now(cls, tz=None):

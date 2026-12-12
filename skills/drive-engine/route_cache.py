@@ -4,8 +4,8 @@ Each sweep used to ask Google again for every drive pair, including drives
 weeks away, and exhausted the daily Distance Matrix quota within the first few
 sweeps after the reset. Google is asked with `departure_time=now`, so a far
 drive's answer does not improve by re-asking every 30 minutes. The router
-reuses an entry younger than `ROUTE_TTL`. Within `LIVE_ROUTE_HORIZON`,
-it requires a recent estimate for the same scheduled start or arrival.
+reuses an entry younger than `ROUTE_TTL` for the same scheduled start or
+arrival. Within `LIVE_ROUTE_HORIZON`, it requires a recent live estimate.
 
 Hint, not authority (per `coding-policy: stateful-artifacts`), like
 `airport_facts_cache`: a missing, unreadable or other-versioned file means
@@ -14,8 +14,8 @@ quota or provider failure is never pinned.
 
 State file (see `state-schema.md`):
     <state_dir>/route-cache.json
-    {"schema_version": 2, "routes": [{"origin", "destination", "seconds",
-      "km" (number or null), "fetched_at" (ISO 8601 UTC), "live_windows"}]}
+    {"schema_version": 3, "routes": [{"schema_version", "origin", "destination", "seconds",
+      "km" (number or null), "fetched_at" (ISO 8601 UTC), "live_windows", "windows"}]}
 
 stdlib-only per `coding-policy: dependency-management` (Stdlib First).
 """
@@ -35,7 +35,7 @@ from typing import Any
 
 from skip_state import state_dir
 
-ROUTE_CACHE_SCHEMA_VERSION = 2
+ROUTE_CACHE_SCHEMA_VERSION = 3
 ROUTE_TTL = timedelta(hours=24)
 # A drive starting within this horizon is routed live: current traffic matters
 # there, and nowhere else since Google is asked with `departure_time=now`. It
@@ -50,6 +50,7 @@ class CachedRoute:
     km: float | None
     fetched_at: datetime
     live_windows: frozenset[str] = frozenset()
+    windows: frozenset[str] = frozenset()
 
 
 RouteKey = tuple[str, str]
@@ -69,6 +70,12 @@ def _parse_time(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
+def _read_windows(value: object) -> frozenset[str]:
+    if isinstance(value, list):
+        return frozenset(window for window in value if isinstance(window, str))
+    return frozenset()
+
+
 def load_routes() -> dict[RouteKey, CachedRoute]:
     """The persisted routes, or `{}` when there is no usable cache. Anything
     other than a plain missing file is reported on stderr; malformed entries
@@ -85,7 +92,8 @@ def load_routes() -> dict[RouteKey, CachedRoute]:
         return {}
     if (
         not isinstance(payload, dict)
-        or payload.get("schema_version") not in (1, ROUTE_CACHE_SCHEMA_VERSION)
+        or type(payload.get("schema_version")) is not int
+        or payload.get("schema_version") not in (1, 2, ROUTE_CACHE_SCHEMA_VERSION)
         or not isinstance(payload.get("routes"), list)
     ):
         print(f"[drive-engine] route cache {path} unsupported; routing live", file=sys.stderr)
@@ -93,6 +101,8 @@ def load_routes() -> dict[RouteKey, CachedRoute]:
     routes: dict[RouteKey, CachedRoute] = {}
     for entry in payload["routes"]:
         if not isinstance(entry, dict):
+            continue
+        if payload["schema_version"] == 3 and entry.get("schema_version") != 3:
             continue
         origin, destination = entry.get("origin"), entry.get("destination")
         seconds = entry.get("seconds")
@@ -114,14 +124,20 @@ def load_routes() -> dict[RouteKey, CachedRoute]:
             and km >= 0
         ):
             km = None
-        windows = entry.get("live_windows") if payload["schema_version"] == 2 else None
+        live_windows = (
+            _read_windows(entry.get("live_windows"))
+            if payload["schema_version"] >= 2
+            else frozenset()
+        )
+        windows = (
+            _read_windows(entry.get("windows")) if payload["schema_version"] >= 3 else frozenset()
+        )
         routes[(origin, destination)] = CachedRoute(
             seconds,
             None if km is None else float(km),
             fetched_at,
-            frozenset(window for window in windows if isinstance(window, str))
-            if isinstance(windows, list)
-            else frozenset(),
+            live_windows,
+            windows | live_windows,
         )
     return routes
 
@@ -133,12 +149,14 @@ def store_routes(routes: dict[RouteKey, CachedRoute], *, now: datetime) -> None:
         "schema_version": ROUTE_CACHE_SCHEMA_VERSION,
         "routes": [
             {
+                "schema_version": ROUTE_CACHE_SCHEMA_VERSION,
                 "origin": origin,
                 "destination": destination,
                 "seconds": route.seconds,
                 "km": route.km,
                 "fetched_at": route.fetched_at.isoformat(),
                 "live_windows": sorted(route.live_windows),
+                "windows": sorted(route.windows),
             }
             for (origin, destination), route in sorted(routes.items())
             if now - route.fetched_at < ROUTE_TTL
