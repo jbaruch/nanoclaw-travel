@@ -489,12 +489,15 @@ def test_home_metro_placeholder_routes_meeting_from_current_home(monkeypatch, tm
     assert returning.end == datetime(2026, 9, 11, 19, 40, tzinfo=UTC)
 
 
+@pytest.mark.route_cache
 def test_repeat_sweep_routes_only_changed_new_or_traffic_near_legs(monkeypatch, tmp_path):
     import tesla_planning
 
     real_meeting_blocks = reconcile_sweep.meeting_desired_blocks
     real_build_plan = reconcile_sweep.build_plan
     _stub_live_clients(monkeypatch, lambda: None, tmp_path)
+    monkeypatch.setenv("FLIGHT_ASSIST_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(maps_client, "pacific_day", lambda: "2026-09-11")
     monkeypatch.setattr(reconcile_sweep, "meeting_desired_blocks", real_meeting_blocks)
     monkeypatch.setattr(reconcile_sweep, "build_plan", real_build_plan)
 
@@ -551,7 +554,12 @@ def test_repeat_sweep_routes_only_changed_new_or_traffic_near_legs(monkeypatch, 
         lambda plan, *_args, **_kwargs: plans.append(plan) or {"data": {}},
     )
 
-    assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 2
+    data = reconcile_sweep._run_sweep()["data"]
+    assert data["distance_matrix_attempts"] == 2
+    assert data["distance_matrix_daily"] == {
+        "pacific_day": "2026-09-11",
+        "elements_by_caller": {"drive-engine": 2},
+    }
     home = "12 Example St"
     assert calls == [(home, "First venue"), ("First venue", home)]
     assert len(plans[-1].creates) == 2
@@ -582,6 +590,16 @@ def test_repeat_sweep_routes_only_changed_new_or_traffic_near_legs(monkeypatch, 
     assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 1
     assert calls == [(home, "First venue")]
     assert departures == [["now"]]
+
+    class StillInTrafficHorizon(InTrafficHorizon):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(minutes=15)
+
+    monkeypatch.setattr(reconcile_sweep, "datetime", StillInTrafficHorizon)
+    calls.clear()
+    assert reconcile_sweep._run_sweep()["data"]["distance_matrix_attempts"] == 0
+    assert calls == []
 
     monkeypatch.setattr(reconcile_sweep, "datetime", HalfHourLater)
     calls.clear()

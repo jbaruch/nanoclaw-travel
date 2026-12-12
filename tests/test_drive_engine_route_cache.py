@@ -1,4 +1,4 @@
-"""Cross-sweep route cache (#437): reuse distant drives, route near-term live."""
+"""Cross-sweep route reuse and live departure-window refreshes (#437)."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def test_distant_drive_is_reused_by_later_sweeps_within_the_ttl():
     assert distances == {PAIR: 25.0}
 
 
-def test_near_term_drive_is_routed_live_once_per_sweep():
+def test_near_term_drive_refreshes_a_distant_estimate():
     sweep(Maps(), NOW)(*PAIR)
     later = Maps(seconds=2700)
     route = sweep(later, NOW + timedelta(minutes=30))
@@ -172,3 +172,24 @@ def test_a_failed_live_refresh_does_not_poison_cached_callers():
     assert route_when(route, *PAIR, starts=NOW + timedelta(hours=1)) is None
     assert route(*PAIR) == timedelta(minutes=30)
     assert route_when(route, *PAIR, starts=NOW + timedelta(days=5)) == timedelta(minutes=30)
+
+
+def test_unchanged_live_departure_windows_reuse_the_cache_across_sweeps():
+    first = Maps()
+    starts = NOW + timedelta(minutes=90)
+    arrives = NOW + timedelta(minutes=105)
+    route = sweep(first, NOW)
+    route_when(route, *PAIR, starts=starts)
+    route_when(route, *PAIR, arrives=arrives)
+    assert first.calls == [PAIR]
+
+    later = Maps(seconds=2700)
+    route = sweep(later, NOW + timedelta(minutes=30))
+    assert route_when(route, *PAIR, starts=starts) == timedelta(minutes=30)
+    assert route_when(route, *PAIR, arrives=arrives) == timedelta(minutes=30)
+    assert later.calls == []
+    assert route_when(route, *PAIR, starts=starts + timedelta(minutes=15)) == timedelta(minutes=45)
+    assert later.calls == [PAIR]
+    assert route_when(route, PAIR[0], "New destination", starts=starts) == timedelta(minutes=45)
+    assert route_when(route, "New origin", PAIR[1], starts=starts) == timedelta(minutes=45)
+    assert later.calls == [PAIR, (PAIR[0], "New destination"), ("New origin", PAIR[1])]

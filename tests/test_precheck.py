@@ -385,7 +385,11 @@ def test_run_cycle_passes_bounded_per_call_timeout_to_maps_client(state_root: Pa
     monkeypatch.setenv("GOOGLE_MAPS_API_KEY", "synthetic-key")
     with patch("precheck.MapsClient.from_env") as mock_maps_from_env:
         precheck._run_cycle(now_utc=datetime(2026, 5, 18, 16, 0, 0, tzinfo=UTC))
-    mock_maps_from_env.assert_called_once_with(timeout=precheck._MAPS_HTTP_CALL_TIMEOUT_SECONDS)
+    mock_maps_from_env.assert_called_once_with(
+        timeout=precheck._MAPS_HTTP_CALL_TIMEOUT_SECONDS,
+        caller="flight-assist",
+        retry_street_address=False,
+    )
     assert precheck._MAPS_HTTP_CALL_TIMEOUT_SECONDS == 2.0
     assert precheck._MAPS_CALL_TIMEOUT_SECONDS == 8.0
 
@@ -3111,7 +3115,8 @@ def test_failed_live_airport_lookup_does_not_turn_prior_coords_into_away_proof(
     assert not any(e["event"]["reason"] == "time_to_leave" for e in events)
 
 
-def test_precheck_real_maps_fallback_fits_the_reserved_aggregate_budget(monkeypatch):
+def test_precheck_real_maps_fallback_fits_the_reserved_aggregate_budget(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLIGHT_ASSIST_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("GOOGLE_MAPS_API_KEY", "synthetic-key")
     monkeypatch.setenv("TOMTOM_API_KEY", "synthetic-key")
     elapsed = {"t": 0.0}

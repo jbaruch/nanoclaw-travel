@@ -353,6 +353,12 @@ before enabling any schema-10 writer, including owner reads that migrate files
 on disk. Files migrate independently, so keep dual acceptance until no schema-9
 index or flight records remain. Config stays at schema 9 throughout.
 
+## `maps-daily.sqlite3` — Google Distance Matrix quota days
+
+`maps_daily.py` owns this store in the flight-assist state directory. Database and row schema versions are 1. `elements` records attempted elements keyed by Pacific calendar date and caller. `holds` records Pacific days when Google returned a daily refusal. Admission checks and element increments occur in one transaction. A hold applies through the end of its Pacific date, including across sweeps and client restarts.
+
+Drive Engine and Flight Assist use the shared store through `MapsClient.from_env`. Diagnostics expose the current date and counts as `distance_matrix_daily` in sweep output. Counts include refused and failed dispatch attempts. On a daily refusal the first writer logs the counts. As a quota gate, the store withholds Google admission if unreadable or on an unsupported version. The logged error identifies the state failure and TomTom remains available.
+
 ## `maps-quota.json` — provider cooldowns
 
 Flight Assist precheck alone reads and writes this optional file while holding

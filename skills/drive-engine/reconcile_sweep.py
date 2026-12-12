@@ -126,12 +126,9 @@ _APPLY_PHASE_BUDGET_SECONDS = 20.0
 
 # Per-call timeout for the sweep's own maps client (the shared default is 10s).
 # The real watchdog against a hung provider now that there is no plan deadline: a
-# single `travel_time` — worst case one Google call plus three sequential TomTom
-# fallback calls — is bounded to ≤ 4 × 4s = 16s of waiting on the network. TomTom
-# pacing (0.4s) and 429 backoff (1s + 3s) add up to ~5.2s of sleeping per TomTom
-# call on top of that, so a route can take longer than 16s in total. A leg that
-# times out is skipped this cycle and retried next sweep (the reconcile is
-# idempotent).
+# single `travel_time` may dispatch one Google call, two geocodes (plus
+# one street-address retry each), and a TomTom route. TomTom pacing and 429
+# retries add time. A leg that times out retries next sweep.
 _SWEEP_MAPS_TIMEOUT_SECONDS = 4.0
 
 # Per-call timeout for the sweep's byAir client (the shared default is 30s). The
@@ -174,7 +171,6 @@ class _SweepMaps:
             for pair, estimate in self._estimates.items()
             if estimate.source != "google" and _has_text_airport(pair)
         )
-        print("[drive-engine] Google Matrix quota held for this sweep", file=sys.stderr)
 
     def travel_time(self, origin: str, destination: str) -> TravelTime:
         from maps_client import MapsError
@@ -339,7 +335,7 @@ def make_route(
     too, so a dead endpoint isn't re-attempted every leg.
 
     With `persisted` and `now`, a successful answer is also kept across sweeps
-    (`route_cache`, #437); see `_Router` for which calls bypass it.
+    (`route_cache`, #437), with a shorter lifetime for scheduled live estimates.
 
     There is no routing deadline: the plan phase runs to completion (#211).
     Runaway routing is bounded instead by the maps client's per-call timeout
@@ -350,10 +346,21 @@ def make_route(
     from route_cache import LIVE_ROUTE_HORIZON, ROUTE_TTL, CachedRoute, store_routes
 
     memo: dict[tuple[str, str], timedelta | None] = {} if cache is None else cache
-    # Pairs the provider was asked about this sweep, so a near-term call never
-    # settles for a cross-sweep answer and never asks twice.
+    # Share one fresh provider answer per pair inside the sweep.
     asked: set[tuple[str, str]] = set()
     live_memo: dict[tuple[str, str], timedelta | None] = {}
+
+    def save(key: tuple[str, str], entry: CachedRoute) -> None:
+        if persisted is None or now is None:
+            return
+        persisted[key] = entry
+        try:
+            store_routes(persisted, now=now)
+        except OSError as exc:
+            print(
+                f"[drive-engine] route cache not saved ({exc}); next sweep routes live",
+                file=sys.stderr,
+            )
 
     def route_at(
         origin: str, destination: str, starts: datetime | None, arrives: datetime | None
@@ -369,9 +376,30 @@ def make_route(
         elif now is not None and arrives is not None:
             estimate = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
             live = arrives >= now and estimate - now <= LIVE_ROUTE_HORIZON
-        if live and key in asked:
-            return live_memo[key]
-        if not live:
+        window = ""
+        if live:
+            if starts is not None:
+                window = f"start:{starts.astimezone(UTC).isoformat()}"
+            elif arrives is not None:
+                window = f"arrival:{arrives.astimezone(UTC).isoformat()}"
+            if key in asked:
+                if (
+                    live_memo[key] is not None
+                    and kept is not None
+                    and window not in kept.live_windows
+                ):
+                    save(key, replace(kept, live_windows=kept.live_windows | {window}))
+                return live_memo[key]
+            if (
+                kept is not None
+                and now is not None
+                and window in kept.live_windows
+                and timedelta(0) <= now - kept.fetched_at < LIVE_ROUTE_HORIZON
+            ):
+                if distances is not None and kept.km is not None:
+                    distances[key] = kept.km
+                return timedelta(seconds=kept.seconds)
+        else:
             if key in memo:
                 return memo[key]
             if kept is not None and timedelta(0) <= now - kept.fetched_at < ROUTE_TTL:
@@ -414,15 +442,11 @@ def make_route(
         if distances is not None and km is not None:
             distances[key] = km
         remember(result)
-        if persisted is not None and now is not None:
-            persisted[key] = CachedRoute(int(seconds), km, now)
-            try:
-                store_routes(persisted, now=now)
-            except OSError as exc:
-                print(
-                    f"[drive-engine] route cache not saved ({exc}); next sweep routes live",
-                    file=sys.stderr,
-                )
+        if now is not None:
+            windows = frozenset({window}) if live else frozenset()
+            if kept is not None and timedelta(0) <= now - kept.fetched_at < LIVE_ROUTE_HORIZON:
+                windows |= kept.live_windows
+            save(key, CachedRoute(int(seconds), km, now, windows))
         return result
 
     return _Router(route_at)
@@ -2047,7 +2071,7 @@ def _run_sweep() -> dict:
     schedule = load_travel_schedule()
     home_airports = read_home_airports()
 
-    raw_maps = MapsClient.from_env(timeout=_SWEEP_MAPS_TIMEOUT_SECONDS)
+    raw_maps = MapsClient.from_env(timeout=_SWEEP_MAPS_TIMEOUT_SECONDS, caller="drive-engine")
     maps = _SweepMaps(raw_maps)
     # One memoizing route closure for the whole sweep — meeting legs and airport
     # legs share it, so a repeated (origin, destination) pair costs one provider
@@ -2490,6 +2514,9 @@ def _run_sweep() -> dict:
         payload["data"]["flight_index_warning"] = _INDEX_UNAVAILABLE
     payload["data"]["origin_sources"] = list(result.origin_sources)
     payload["data"]["distance_matrix_attempts"] = raw_maps.distance_matrix_attempts
+    diagnostics = getattr(raw_maps, "distance_matrix_diagnostics", None)
+    if diagnostics is not None and (daily := diagnostics()) is not None:
+        payload["data"]["distance_matrix_daily"] = daily
     return payload
 
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.49 — 2026-12-11
+
+- Hold Google Distance Matrix until midnight Pacific after a quota refusal, report attempted elements by caller, reuse unchanged drive routes, and retry TomTom geocoding with the street address when the venue-prefixed address fails (#435).
+
 ## 0.3.48 — 2026-12-11
 
 - Write the resolved Tessie vehicle alias on a drive block as `extendedProperties.shared.tessie_vehicle`, and clear that key on patch when the leg no longer resolves. Private `dengine_*` state is unchanged. A changed or missing alias on an existing block now triggers a patch, and a transient vehicle lookup failure keeps the published alias.

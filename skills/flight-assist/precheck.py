@@ -1138,7 +1138,12 @@ def _maybe_maps_client() -> MapsClient | None:
     """
     if not os.environ.get("GOOGLE_MAPS_API_KEY"):
         return None
-    return MapsClient.from_env(timeout=_MAPS_HTTP_CALL_TIMEOUT_SECONDS)
+    # The precheck reserves four routing requests, including the original geocodes.
+    return MapsClient.from_env(
+        timeout=_MAPS_HTTP_CALL_TIMEOUT_SECONDS,
+        caller="flight-assist",
+        retry_street_address=False,
+    )
 
 
 def _process_flight(

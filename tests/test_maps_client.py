@@ -74,6 +74,11 @@ def _error_response(status: str, error_message: str = "synthetic error") -> _Fak
     return _FakeResponse(body)
 
 
+@pytest.fixture(autouse=True)
+def daily_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLIGHT_ASSIST_STATE_DIR", str(tmp_path))
+
+
 @pytest.fixture
 def client() -> MapsClient:
     return MapsClient(SYNTH_KEY, timeout=5.0)
@@ -666,3 +671,97 @@ def test_tomtom_calls_are_spaced():
         client._get("https://fixture.invalid")
         client._get("https://fixture.invalid")
     assert sleep.call_count == 1 and 0 < sleep.call_args.args[0] <= 0.4
+
+
+@pytest.mark.parametrize("status", ["OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT"])
+@pytest.mark.parametrize("element", [False, True])
+def test_daily_refusal_survives_new_clients_and_resets_at_pacific_midnight(
+    monkeypatch, capsys, status, element
+):
+    from datetime import UTC, datetime
+
+    import maps_daily
+
+    monkeypatch.setenv("GOOGLE_MAPS_API_KEY", SYNTH_KEY)
+    monkeypatch.delenv("TOMTOM_API_KEY", raising=False)
+    # Pacific midnight follows 07:59 UTC in winter.
+    now = datetime(2026, 1, 16, 7, 59, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(zone):
+            return now.astimezone(zone)
+
+    monkeypatch.setattr(maps_daily, "datetime", Clock)
+    refusal = (
+        _FakeResponse(
+            json.dumps({"status": "OK", "rows": [{"elements": [{"status": status}]}]}).encode()
+        )
+        if element
+        else _error_response(status)
+    )
+    with patch(
+        "urllib.request.urlopen", side_effect=[_ok_response(), refusal, _ok_response()]
+    ) as get:
+        MapsClient.from_env(caller="flight-assist").travel_time("home", "airport")
+        first_sweep = MapsClient.from_env(caller="drive-engine")
+        with pytest.raises(MapsError, match=status):
+            first_sweep.travel_time("A|B", "C|D|E")
+        restarted = MapsClient.from_env(caller="drive-engine")
+        restarted._tomtom = TomTomClient(SYNTH_TOMTOM_KEY)
+        backup = TravelTime(600, 600, 1, 1000, "home", "airport", "tomtom")
+        with patch.object(TomTomClient, "travel_time", return_value=backup):
+            assert restarted.travel_time("home", "airport") is backup
+        with pytest.raises(MapsError, match="GOOGLE_DAILY_HOLD"):
+            restarted.travel_time("home", "airport", only_provider="google")
+        assert get.call_count == 2
+        assert restarted.distance_matrix_attempts == 0
+        assert restarted.distance_matrix_diagnostics() == {
+            "pacific_day": "2026-01-15",
+            "elements_by_caller": {"flight-assist": 1, "drive-engine": 6},
+        }
+        now = now.replace(hour=8, minute=0)
+        restarted.travel_time("home", "airport")
+        assert get.call_count == 3
+        assert restarted.distance_matrix_diagnostics() == {
+            "pacific_day": "2026-01-16",
+            "elements_by_caller": {"drive-engine": 1},
+        }
+    assert capsys.readouterr().err.count("quota held until midnight Pacific") == 1
+
+
+@pytest.mark.parametrize("address_resolves", [True, False])
+def test_tomtom_retries_unmatched_venue_with_street_address(address_resolves):
+    address = "45 Changklan Road, Chiang Mai"
+    venue = f"His & Her Tailors House, {address}"
+    queried = []
+    client = TomTomClient(SYNTH_TOMTOM_KEY)
+
+    def get(request, **_):
+        url = urllib.parse.urlsplit(request.full_url)
+        if "/geocode/" in url.path:
+            query = urllib.parse.unquote(url.path.rsplit("/", 1)[1].removesuffix(".json"))
+            queried.append(query)
+            if query == address and address_resolves:
+                return _tomtom_geocode_response(resolved=address)
+            return _FakeResponse(b'{"results": []}')
+        return _tomtom_route_response()
+
+    with patch("urllib.request.urlopen", side_effect=get), patch("time.sleep"):
+        if address_resolves:
+            assert client.travel_time("18.7,98.9", venue).destination_resolved == address
+        else:
+            with pytest.raises(MapsError, match="TOMTOM_GEOCODE_ZERO_RESULTS"):
+                client.travel_time("18.7,98.9", venue)
+    assert queried == [venue, address]
+
+
+def test_bad_daily_store_skips_google(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GOOGLE_MAPS_API_KEY", SYNTH_KEY)
+    (tmp_path / "maps-daily.sqlite3").write_text("invalid database", encoding="utf-8")
+    client = MapsClient.from_env()
+    with patch("urllib.request.urlopen") as get, pytest.raises(MapsError, match="admission state"):
+        client.travel_time("home", "airport", only_provider="google")
+    get.assert_not_called()
+    assert client.distance_matrix_diagnostics() is None
+    assert capsys.readouterr().err.count("daily state unavailable") == 1

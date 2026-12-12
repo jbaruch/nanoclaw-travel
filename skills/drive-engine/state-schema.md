@@ -67,14 +67,14 @@ Cross-sweep cache of drive durations keyed by directed `(origin, destination)`. 
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "routes": [
-    {"origin": "12 Example St", "destination": "BNA", "seconds": 1800, "km": 25.0, "fetched_at": "2026-12-08T12:00:00+00:00"}
+    {"origin": "12 Example St", "destination": "BNA", "seconds": 1800, "km": 25.0, "fetched_at": "2026-12-08T12:00:00+00:00", "live_windows": ["start:2026-12-08T13:30:00+00:00"]}
   ]
 }
 ```
 
-- A route younger than `ROUTE_TTL` (24 h) is reused unless the drive starts within `LIVE_ROUTE_HORIZON` (2 h, the Calendar admission horizon), which is routed live once per sweep. Callers pass either the drive's start (`starts=`) or the time it must arrive (`arrives=`). A start is near-term when it lies between now and the horizon; an arrival is near-term while it is still ahead and its estimated start (arrival minus the cached duration) is within the horizon. A failed near-term refresh fails closed: the leg holds as on any route failure rather than reusing stale timing. Every leg that builds a Calendar drive block passes its time; only callers that do not know when a drive happens (trip classification, lodging membership, EV distance lookups) take the cached answer. An entry dated in the future is not fresh.
+- A route younger than `ROUTE_TTL` (24 h) is reused unless the drive starts within `LIVE_ROUTE_HORIZON` (2 h, the Calendar admission horizon), where a successful estimate for the same scheduled start or arrival is reused for up to two hours. Schema-1 records are read as distant estimates and rewritten as schema 2 on the next cache write. Callers pass either the drive's start (`starts=`) or the time it must arrive (`arrives=`). A start is near-term when it lies between now and the horizon; an arrival is near-term while it is still ahead and its estimated start (arrival minus the cached duration) is within the horizon. A failed near-term refresh fails closed: the leg holds as on any route failure rather than reusing stale timing. Every leg that builds a Calendar drive block passes its time; only callers that do not know when a drive happens (trip classification, lodging membership, EV distance lookups) take the cached answer. An entry dated in the future is not fresh.
 - Only successful provider answers are stored, so a quota refusal or failure is retried by the next sweep. Entries past the TTL are dropped on write.
 - **Hint, not authority**: a missing, unreadable or other-versioned file reads as empty and the sweep routes live; malformed entries are dropped. A write failure is reported on stderr and the sweep continues.
 
