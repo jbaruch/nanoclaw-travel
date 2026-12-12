@@ -30,6 +30,7 @@ import precheck  # noqa: E402
 
 # Insert the shipped bundle path before importing its delivery module.
 from maps_client import MapsClient, TomTomClient, TravelTime  # noqa: E402
+from maps_daily import MapsDaily  # noqa: E402
 from notification_delivery import DeliveryBusy, notification_store  # noqa: E402
 from operator_tz import OperatorTz  # noqa: E402
 from state import (  # noqa: E402
@@ -3808,3 +3809,52 @@ def test_both_cooling_probes_once_per_poll_and_timeout_does_not_extend(state_roo
         precheck._run_cycle(now_utc=first + timedelta(minutes=4))
         assert (google.call_count, tomtom.call_count) == (2, 2)
         assert row()["deadlines"] == {"google": expiry}
+
+
+@pytest.mark.parametrize(
+    ("day", "reset_hour"),
+    [("2026-05-18", 7), ("2026-12-08", 8)],
+)
+def test_persisted_google_daily_hold_expires_at_pacific_midnight(
+    state_root, monkeypatch, day, reset_hour
+):
+    import maps_client
+
+    reset = datetime.fromisoformat(day).replace(tzinfo=UTC, hour=reset_hour) + timedelta(days=1)
+    clock = MagicMock(return_value=day)
+    monkeypatch.setattr(maps_client, "pacific_day", clock)
+    daily_dir = state_root / "shared"
+    monkeypatch.setattr(maps_client, "state_dir", lambda: daily_dir)
+    assert MapsDaily(daily_dir / "maps-daily.sqlite3").hold(day)
+
+    google = TravelTime(600, 600, 1.0, 10000, "home", "airport", "google")
+    fetch = MagicMock()
+    monkeypatch.setattr(maps_client, "_get_json", fetch)
+    monkeypatch.setattr(MapsClient, "_parse", MagicMock(return_value=google))
+    backup = TomTomClient("fixture")
+    tomtom = TravelTime(900, 900, 1.0, 10000, "home", "airport", "tomtom")
+    monkeypatch.setattr(backup, "travel_time", MagicMock(return_value=tomtom))
+
+    def query(now):
+        return precheck._query_maps_with_quota(
+            MapsClient("fixture", tomtom=backup, caller="flight-assist"),
+            precheck.MapsQuotaStore.load(),
+            12345,
+            "a" * 64,
+            "home",
+            "airport",
+            now,
+            reset + timedelta(hours=1),
+        )
+
+    path = state_root / "maps-quota.json"
+    assert query(reset - timedelta(minutes=5)) is tomtom
+    assert json.loads(path.read_bytes())["flights"]["12345"]["deadlines"] == {
+        "google": reset.isoformat()
+    }
+    fetch.assert_not_called()
+
+    clock.return_value = reset.astimezone(precheck.PACIFIC).date().isoformat()
+    assert query(reset + timedelta(minutes=5)) is google
+    fetch.assert_called_once()
+    assert json.loads(path.read_bytes())["flights"] == {}

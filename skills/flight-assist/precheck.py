@@ -48,6 +48,7 @@ import traceback
 import urllib.error
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from datetime import time as wall_time
 from hashlib import sha256
 from pathlib import Path
 
@@ -75,6 +76,7 @@ from connection_risk import (  # noqa: E402
 from host_send import REPLY_TIMEOUT_SECONDS, SendError, send_message  # noqa: E402
 from itinerary import CANCELLED, DIVERTED, Transport, parse_time  # noqa: E402
 from maps_client import MapsClient, MapsError, MapsProvider, TravelTime  # noqa: E402
+from maps_daily import PACIFIC  # noqa: E402
 from maps_quota import (  # noqa: E402
     QUOTA_SCHEMA_VERSION,
     MapsQuotaStore,
@@ -1690,12 +1692,18 @@ def _query_maps_with_quota(
 
     if result is not None and only is not None:
         deadlines.pop(only, None)
-    new_deadline = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
-    if new_deadline > now_utc:
-        for provider in limited:
-            previous = deadlines.get(provider)
-            if previous is None or new_deadline > datetime.fromisoformat(previous):
-                deadlines[provider] = new_deadline.astimezone(UTC).isoformat()
+    cooldown_end = min(now_utc + _MAPS_QUOTA_HOLD, latest_leave_by)
+    for provider in limited:
+        new_deadline = cooldown_end
+        if provider == "google":
+            tomorrow = now_utc.astimezone(PACIFIC).date() + timedelta(days=1)
+            reset = datetime.combine(tomorrow, wall_time.min, tzinfo=PACIFIC)
+            new_deadline = min(new_deadline, reset)
+        previous = deadlines.get(provider)
+        if new_deadline > now_utc and (
+            previous is None or new_deadline > datetime.fromisoformat(previous)
+        ):
+            deadlines[provider] = new_deadline.astimezone(UTC).isoformat()
     if probe and result is None and only is not None:
         hint = {"kind": "failed_probe", "provider": only}
     elif len(deadlines) == 2 and len(limited) == 1:

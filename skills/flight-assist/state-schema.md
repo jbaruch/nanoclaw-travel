@@ -394,6 +394,7 @@ provider responses, or notice state.
 
 Only explicit provider quota replies create or extend deadlines. A new deadline
 is capped at 30 minutes from the refusal and at the latest leave-by at that time.
+Google deadlines are also capped at the next Pacific midnight.
 Neither a clock rollback nor a change to leave-by shortens a recorded deadline.
 The scope follows the flight and departure airport, independent of the origin,
 GPS availability, or departure time. Traffic rechecks still use the exact route
