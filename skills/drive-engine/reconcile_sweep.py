@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from conference_attendance import Attendance
     from lodging_source import TripPlan
     from maps_client import MapsClient, TravelTime
+    from route_cache import CachedRoute, RouteKey
 
 RouteFn = Callable[[str, str], "timedelta | None"]
 
@@ -151,12 +152,12 @@ _DELAY_FRESHNESS_WINDOW = timedelta(hours=24)
 
 
 class _SweepMaps:
-    """Share directed-pair evidence and hold Google quota for one sweep."""
+    """Share route evidence by anchor and hold Google quota for one sweep."""
 
     def __init__(self, maps: MapsClient):
         self._maps = maps
-        self._estimates: dict[tuple[str, str], TravelTime] = {}
-        self._failures: dict[tuple[str, str], tuple[str, str, bool]] = {}
+        self._estimates: dict[RouteKey, TravelTime] = {}
+        self._failures: dict[RouteKey, tuple[str, str, bool]] = {}
         self._google_held = False
         # Routes TomTom answered 429 for this sweep (#435): transient.
         self.rate_limited_pairs: set[tuple[str, str]] = set()
@@ -167,15 +168,16 @@ class _SweepMaps:
         # A route caller may already have cached None after rejecting a
         # text-airport fallback, so refresh its quota status at the hold.
         self.quota_unknown_pairs.update(
-            pair
-            for pair, estimate in self._estimates.items()
-            if estimate.source != "google" and _has_text_airport(pair)
+            (origin, destination)
+            for (origin, destination, _), estimate in self._estimates.items()
+            if estimate.source != "google" and _has_text_airport((origin, destination))
         )
 
-    def travel_time(self, origin: str, destination: str) -> TravelTime:
+    def travel_time(self, origin: str, destination: str, *, anchor: str = "") -> TravelTime:
         from maps_client import MapsError
 
-        key = (origin, destination)
+        pair = (origin, destination)
+        key = (origin, destination, anchor)
         if key in self._estimates:
             return self._estimates[key]
         if key in self._failures:
@@ -193,10 +195,10 @@ class _SweepMaps:
                 isinstance(err, urllib.error.HTTPError) and err.code == 429
                 for err in (exc, exc.__cause__)
             ):
-                self.rate_limited_pairs.add(key)
+                self.rate_limited_pairs.add(pair)
             if self._google_held:
                 # TomTom alone cannot prove no route while Google is withheld.
-                self.quota_unknown_pairs.add(key)
+                self.quota_unknown_pairs.add(pair)
                 status, message = "SWEEP_QUOTA_HELD", "Routing unknown with Google held"
                 self._failures[key] = (status, message, False)
                 raise MapsError(status, message, definitive_no_route=False) from exc
@@ -210,10 +212,10 @@ class _SweepMaps:
         # Share the estimate unchanged. The router still requires a Google
         # source for a text-airport drive.
         self._estimates[key] = estimate
-        if estimate.source != "google" and self._google_held and _has_text_airport(key):
-            self.quota_unknown_pairs.add(key)
+        if estimate.source != "google" and self._google_held and _has_text_airport(pair):
+            self.quota_unknown_pairs.add(pair)
         else:
-            self.quota_unknown_pairs.discard(key)
+            self.quota_unknown_pairs.discard(pair)
         return estimate
 
 
@@ -322,17 +324,13 @@ def make_route(
     *,
     cache: dict[tuple[str, str], timedelta | None] | None = None,
     distances: dict[tuple[str, str], float] | None = None,
-    persisted: dict | None = None,
+    persisted: dict[RouteKey, CachedRoute] | None = None,
     now: datetime | None = None,
 ) -> RouteFn:
     """A memoizing `route(origin, destination) -> timedelta | None`.
 
-    Per `MapsClient`'s own contract ("cache aggressively at the caller level"),
-    dedupes identical (origin, destination) pairs within one sweep — an airport
-    that is both a departure destination and a transfer origin is routed once, not
-    per leg. Traffic is stable across a single sweep, so a cached duration is the
-    same answer the provider would return again (#172). A failed route caches None
-    too, so a dead endpoint isn't re-attempted every leg.
+    Within a sweep, reuse successes and failures for the same route key.
+    Untimed calls use their own key and can share an external pair memo.
 
     With `persisted` and `now`, a successful answer is also kept across sweeps
     (`route_cache`, #437), with a shorter lifetime for scheduled live estimates.
@@ -345,12 +343,10 @@ def make_route(
     from maps_client import MapsError
     from route_cache import LIVE_ROUTE_HORIZON, ROUTE_TTL, CachedRoute, store_routes
 
-    memo: dict[tuple[str, str], timedelta | None] = {} if cache is None else cache
-    # Share one fresh provider answer per pair inside the sweep.
-    asked: set[tuple[str, str]] = set()
-    live_memo: dict[tuple[str, str], timedelta | None] = {}
+    untimed_memo: dict[tuple[str, str], timedelta | None] = {} if cache is None else cache
+    timed_memo: dict[RouteKey, timedelta | None] = {}
 
-    def save(key: tuple[str, str], entry: CachedRoute) -> None:
+    def save(key: RouteKey, entry: CachedRoute) -> None:
         if persisted is None or now is None:
             return
         persisted[key] = entry
@@ -365,63 +361,50 @@ def make_route(
     def route_at(
         origin: str, destination: str, starts: datetime | None, arrives: datetime | None
     ) -> timedelta | None:
-        key = (origin, destination)
-        kept = persisted.get(key) if persisted is not None and now is not None else None
-        # Near-term means the drive is still ahead and starts within the
-        # horizon. An arrival-anchored drive is ahead until its arrival, and its
-        # start is estimated from the cached duration (#437).
+        pair = (origin, destination)
+        anchor = ""
+        if starts is not None:
+            anchor = f"start:{starts.astimezone(UTC).isoformat()}"
+        elif arrives is not None:
+            anchor = f"arrival:{arrives.astimezone(UTC).isoformat()}"
+        key = (origin, destination, anchor)
+
+        if anchor and key in timed_memo:
+            return timed_memo[key]
+        if not anchor and pair in untimed_memo:
+            return untimed_memo[pair]
+
+        def remember(value: timedelta | None) -> timedelta | None:
+            if anchor:
+                timed_memo[key] = value
+            else:
+                untimed_memo[pair] = value
+            return value
+
+        kept = persisted.get(key) if persisted is not None else None
         live = False
         if now is not None and starts is not None:
             live = timedelta(0) <= starts - now <= LIVE_ROUTE_HORIZON
         elif now is not None and arrives is not None:
             estimate = arrives - timedelta(seconds=kept.seconds) if kept is not None else arrives
             live = arrives >= now and estimate - now <= LIVE_ROUTE_HORIZON
-        window = ""
-        if starts is not None:
-            window = f"start:{starts.astimezone(UTC).isoformat()}"
-        elif arrives is not None:
-            window = f"arrival:{arrives.astimezone(UTC).isoformat()}"
 
-        if key in asked and live_memo[key] is not None:
-            if kept is not None and window:
-                windows = kept.windows | {window}
-                live_windows = kept.live_windows | {window} if live else kept.live_windows
-                if windows != kept.windows or live_windows != kept.live_windows:
-                    save(key, replace(kept, windows=windows, live_windows=live_windows))
-            return live_memo[key]
-        if not live and not window and key in memo:
-            return memo[key]
         if kept is not None and now is not None:
             horizon = LIVE_ROUTE_HORIZON if live else ROUTE_TTL
-            windows = kept.live_windows if live else kept.windows
-            if (
-                (not window or window in windows)
-                and timedelta(0) <= now - kept.fetched_at < horizon
-                and (not live or key not in asked)
-            ):
+            if (not live or kept.live) and timedelta(0) <= now - kept.fetched_at < horizon:
                 if distances is not None and kept.km is not None:
-                    distances[key] = kept.km
-                duration = timedelta(seconds=kept.seconds)
-                if not live:
-                    memo[key] = duration
-                return duration
-        if key in asked:
-            return live_memo[key]
-        asked.add(key)
-
-        def remember(value: timedelta | None) -> timedelta | None:
-            # A failed live call holds only near-term callers; untimed and
-            # distant callers still use a fresh cached entry this sweep.
-            live_memo[key] = value
-            if value is not None or not live:
-                memo[key] = value
-            return value
+                    distances[pair] = kept.km
+                return remember(timedelta(seconds=kept.seconds))
 
         try:
-            tt = maps.travel_time(origin, destination)
+            tt = (
+                maps.travel_time(origin, destination, anchor=anchor)
+                if isinstance(maps, _SweepMaps)
+                else maps.travel_time(origin, destination)
+            )
         except (MapsError, urllib.error.URLError, TimeoutError):
             return remember(None)
-        if tt.source != "google" and _has_text_airport(key):
+        if tt.source != "google" and _has_text_airport(pair):
             # The backup geocoded "SFO airport" as the town of Airport, MO (#334).
             # A text airport is trusted from the primary only; the leg is held.
             print(
@@ -438,19 +421,10 @@ def make_route(
 
         km = tt.distance_meters / 1000 if finite(tt.distance_meters, 0, 100000000) else None
         if distances is not None and km is not None:
-            distances[key] = km
-        remember(result)
+            distances[pair] = km
         if now is not None:
-            windows = frozenset({window}) if window else frozenset()
-            live_windows = frozenset({window}) if live else frozenset()
-            if kept is not None:
-                age = now - kept.fetched_at
-                if timedelta(0) <= age < ROUTE_TTL:
-                    windows |= kept.windows
-                if timedelta(0) <= age < LIVE_ROUTE_HORIZON:
-                    live_windows |= kept.live_windows
-            save(key, CachedRoute(int(seconds), km, now, live_windows, windows))
-        return result
+            save(key, CachedRoute(int(seconds), km, now, live))
+        return remember(result)
 
     return _Router(route_at)
 

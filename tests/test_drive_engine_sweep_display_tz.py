@@ -1485,7 +1485,7 @@ def test_attendance_v2_full_sweep_commute_outside_and_late_airport(monkeypatch, 
     "first_proximity",
     ["google", "unknown", "zero-results", "tomtom", "unknown-with-backup", "unknown-with-tomtom"],
 )
-def test_attendance_and_bridge_share_route_evidence_only_within_a_sweep(
+def test_attendance_proximity_and_bridge_route_independently(
     monkeypatch, tmp_path, first_proximity
 ):
     from conference_attendance import record_attendance
@@ -1587,23 +1587,16 @@ def test_attendance_and_bridge_share_route_evidence_only_within_a_sweep(
         fallback_calls.clear()
         attempts_before = client.distance_matrix_attempts
         payload = reconcile_sweep._run_sweep()["data"]
-        assert Counter(calls) == dict.fromkeys(traffic, 1)
+        assert Counter(calls) == {**dict.fromkeys(traffic, 1), outbound: 2}
         assert payload["distance_matrix_attempts"] - attempts_before == len(calls)
         assert fallback_calls == ([outbound] if reject_proximity and backup is not None else [])
         plan, held = plans[-1]
         drives = {c.desired.kind: c.desired for c in plan.creates if c.desired.identity == "office"}
-        if reject_proximity and not backup_succeeds:
-            assert "meeting_outbound" not in drives
-            (bridge,) = held
-            assert bridge.key == ("office", "meeting_outbound")
-            assert bridge.not_before == datetime.fromisoformat(onsite_end)
-            assert bridge.reason.endswith("bridge: route failed")
-        else:
-            assert not held
-            drive = drives["meeting_outbound"]
-            assert (drive.origin, drive.destination) == outbound
-            assert drive.earliest_start == datetime.fromisoformat(onsite_end)
-            assert drive.baseline_seconds == (360 if reject_proximity else seconds)
+        assert not held
+        drive = drives["meeting_outbound"]
+        assert (drive.origin, drive.destination) == outbound
+        assert drive.earliest_start == datetime.fromisoformat(onsite_end)
+        assert drive.baseline_seconds == seconds
         drive = drives["meeting_return"]
         assert (drive.origin, drive.destination) == returning
         assert drive.baseline_seconds == 660
@@ -2009,7 +2002,8 @@ def test_trip_presence_quota_only_blocks_an_in_person_participating_invite(
     else:
         assert google_calls == [
             (home, hotel),
-            presence_pair,
+            presence_pair,  # untimed trip-presence check
+            presence_pair,  # scheduled meeting outbound
             (venue, hotel),
             (home, venue),
             (hotel, home),
@@ -2025,7 +2019,9 @@ def test_trip_presence_quota_only_blocks_an_in_person_participating_invite(
     )
 
     run(now + timedelta(minutes=30))
-    assert google_calls == ([(home, hotel), presence_pair] if participation == "accepted" else [])
+    assert google_calls == (
+        [(home, hotel), presence_pair, presence_pair] if participation == "accepted" else []
+    )
     assert backup_calls == []
     [warm] = plans
     assert warm.is_noop
@@ -2039,7 +2035,7 @@ def test_trip_presence_quota_only_blocks_an_in_person_participating_invite(
         assert far.is_noop
 
         run(at_boundary)
-        assert google_calls == [(home, hotel)]
+        assert google_calls == [(home, hotel), (home, hotel)]
         assert backup_calls == []
         [near] = plans
         assert not (near.creates or near.deletes)
